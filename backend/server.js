@@ -41,36 +41,19 @@ const allowedOrigins = new Set(
   FRONTEND_ORIGIN.split(",").map(s => s.trim()).filter(Boolean)
 );
 
-// CORS configuration - MUST be first middleware
+// CORS configuration - simple and direct
 app.use((req, res, next) => {
-  const origin = req.headers.origin;
-  console.log('=== CORS MIDDLEWARE EXECUTED ===');
-  console.log('Request from origin:', origin);
-  console.log('Allowed origins:', Array.from(allowedOrigins));
-  console.log('Request path:', req.path);
-  console.log('Request method:', req.method);
-  
-  if (allowedOrigins.has(origin)) {
-    console.log('CORS: Allowing origin:', origin);
-    res.header('Access-Control-Allow-Origin', origin);
-    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
-    res.header('Access-Control-Allow-Credentials', 'true');
-    console.log('CORS headers set for origin:', origin);
-  } else if (!origin) {
-    // Allow requests without origin (like curl)
-    console.log('CORS: Allowing request without origin');
-  } else {
-    console.log('CORS: Blocking origin:', origin);
-  }
+  // Always set CORS headers for all requests
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  res.header('Access-Control-Allow-Credentials', 'true');
   
   // Handle preflight requests
   if (req.method === 'OPTIONS') {
-    console.log('OPTIONS request for:', req.path);
     return res.sendStatus(200);
   }
   
-  console.log('=== CORS MIDDLEWARE COMPLETED ===');
   next();
 });
 
