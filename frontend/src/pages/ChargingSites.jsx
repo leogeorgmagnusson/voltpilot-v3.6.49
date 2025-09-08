@@ -610,11 +610,11 @@ export default function ChargingSites({ onSiteClick }) {
   // Helper functions for site data
   const getSiteAddress = (siteName) => {
     const addresses = {
-      'Downtown Mall': 'Storgata 123, Oslo',
-      'Business District': 'Thorvald Meyers gate 45, Oslo',
-      'Highway Rest Stop': 'Kirkeveien 166, Oslo'
+      'Downtown Mall': 'Åkerslundsgatan 46, 262 73 Ängelholm',
+      'Business District': 'Farhultsvägen 111, 263 93 Farhult',
+      'Highway Rest Stop': 'Centralgatan 45, 263 31 Höganäs'
     }
-    return addresses[siteName] || `${siteName}, Oslo`
+    return addresses[siteName] || `${siteName}, Sweden`
   }
   
   const getSiteOperator = (siteName) => {
@@ -628,11 +628,11 @@ export default function ChargingSites({ onSiteClick }) {
   
   const getSiteCoordinates = (siteName) => {
     const coordinates = {
-      'Downtown Mall': [59.9139, 10.7522],
-      'Business District': [59.9200, 10.7600],
-      'Highway Rest Stop': [59.9300, 10.7200]
+      'Downtown Mall': [56.2431, 12.8617],
+      'Business District': [56.2431, 12.8617],
+      'Highway Rest Stop': [56.2000, 12.5500]
     }
-    return coordinates[siteName] || [59.9139, 10.7522]
+    return coordinates[siteName] || [56.2431, 12.8617]
   }
   
   const getSiteType = (siteName) => {
@@ -657,11 +657,11 @@ export default function ChargingSites({ onSiteClick }) {
   
   const getSiteContactInfo = (siteName) => {
     const contacts = {
-      'Downtown Mall': { phone: '+47 22 00 00 00', email: 'downtown@espa.no' },
-      'Business District': { phone: '+47 22 00 00 01', email: 'business@wattr.no' },
-      'Highway Rest Stop': { phone: '+47 22 00 00 02', email: 'highway@circlek.no' }
+      'Downtown Mall': { phone: '+46 431 00 00 00', email: 'angelholm@espa.se' },
+      'Business District': { phone: '+46 431 00 00 01', email: 'farhult@wattr.se' },
+      'Highway Rest Stop': { phone: '+46 42 00 00 02', email: 'hoganas@circlek.se' }
     }
-    return contacts[siteName] || { phone: '+47 22 00 00 00', email: 'info@wattr.no' }
+    return contacts[siteName] || { phone: '+46 431 00 00 00', email: 'info@wattr.se' }
   }
 
   // Memoized filtered sites calculation
