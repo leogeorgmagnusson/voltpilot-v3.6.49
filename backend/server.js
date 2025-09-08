@@ -79,6 +79,8 @@ app.use(
       return cb(null, false); // blockera övriga (eller cb(new Error("CORS")))
     },
     credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
   })
 );
 app.use(express.json({ limit: '10mb' }))
