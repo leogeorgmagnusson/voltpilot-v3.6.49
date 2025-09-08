@@ -36,7 +36,7 @@ const app = express()
 const server = createServer(app)
 const io = new Server(server, {
   cors: {
-    origin: allowedOrigins,
+    origin: true, // Allow all origins for Socket.IO (will be restricted by Express CORS)
     methods: ["GET", "POST", "PUT", "DELETE"]
   }
 })
@@ -63,19 +63,24 @@ app.use(helmet({
 app.use(compression())
 app.use(morgan('combined'))
 
-// CORS configuration for production
-const allowedOrigins = [
-  process.env.FRONTEND_ORIGIN || "http://localhost:5173",
-  "https://voltpilot-frontend.onrender.com", // Add your Render frontend URL here
-  "http://localhost:3000",
-  "http://localhost:5173"
-]
+// ==== Konfiguration (läggs FÖRE att vi använder den) ====
+const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173";
+// Stöd för flera origins kommaseparerat
+const allowedOrigins = new Set(
+  FRONTEND_ORIGIN.split(",").map(s => s.trim()).filter(Boolean)
+);
 
-app.use(cors({
-  origin: allowedOrigins,
-  methods: ["GET", "POST", "PUT", "DELETE"],
-  credentials: true
-}))
+// Säkert CORS (tillåt endast dina origins; tillåt även no-origin för t.ex. curl)
+app.use(
+  cors({
+    origin: (origin, cb) => {
+      if (!origin) return cb(null, true);
+      if (allowedOrigins.has(origin)) return cb(null, true);
+      return cb(null, false); // blockera övriga (eller cb(new Error("CORS")))
+    },
+    credentials: true,
+  })
+);
 app.use(express.json({ limit: '10mb' }))
 app.use(express.urlencoded({ extended: true, limit: '10mb' }))
 
