@@ -10,6 +10,7 @@ import SiteDetail from './pages/SiteDetail'
 import Login from './pages/Login'
 import { UserProvider, useUser } from './contexts/UserContext'
 import { FiSun, FiMoon, FiDownload, FiSettings, FiLogOut, FiChevronDown, FiGlobe, FiShield } from 'react-icons/fi'
+import { getApiUrl } from './utils/api'
 
 // Theme Context
 const ThemeContext = createContext()
@@ -49,7 +50,7 @@ function AppContent() {
   })
 
   useEffect(() => {
-    const src = new EventSource('/api/stream')
+    const src = new EventSource(getApiUrl('/api/stream'))
     src.onopen = () => setConnected(true)
     src.onerror = () => setConnected(false)
     src.addEventListener('ping', () => setConnected(true))

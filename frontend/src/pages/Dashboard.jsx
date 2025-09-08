@@ -17,6 +17,7 @@ import { FiZap, FiTrendingUp, FiActivity, FiBatteryCharging, FiWifi, FiCpu, FiDo
 import { useTheme } from '../App'
 import { useUser } from '../contexts/UserContext'
 import SettingsButton from '../components/SettingsButton'
+import { getApiUrl } from '../utils/api'
 
 export default function Dashboard() {
   const [dashboardData, setDashboardData] = useState(null)
@@ -60,7 +61,7 @@ export default function Dashboard() {
   // Fetch network diagnostics data
   const fetchNetworkData = async () => {
     try {
-      const response = await fetch('/api/network/diagnostics')
+      const response = await fetch(getApiUrl('/api/network/diagnostics'))
       if (response.ok) {
         const data = await response.json()
         setNetworkData(data)
@@ -120,7 +121,7 @@ export default function Dashboard() {
 
   const fetchDashboardData = async () => {
     try {
-      const response = await fetch('/api/dashboard/summary')
+      const response = await fetch(getApiUrl('/api/dashboard/summary'))
       const data = await response.json()
       
       // Only update if data has actually changed to prevent unnecessary re-renders
@@ -212,7 +213,7 @@ export default function Dashboard() {
     try {
       setSessionsLoading(true)
       // Use the regular sessions endpoint and filter for completed/stopped sessions
-      const response = await fetch('/api/sessions?limit=1000')
+      const response = await fetch(getApiUrl('/api/sessions?limit=1000'))
       const data = await response.json()
       console.log('All sessions received:', data.sessions?.length || 0, 'sessions')
       console.log('Sample session:', data.sessions?.[0])
