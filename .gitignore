@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+.vite/
+.cache/
+.DS_Store
+*.log
+.env
+.env.*
+!.env.example
+logs/
+*.log
