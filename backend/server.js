@@ -33,6 +33,41 @@ if (process.env.NODE_ENV !== 'production') {
 }
 
 const app = express()
+
+// ==== Konfiguration (läggs FÖRE att vi använder den) ====
+const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173,https://wattr2.onrender.com";
+// Stöd för flera origins kommaseparerat
+const allowedOrigins = new Set(
+  FRONTEND_ORIGIN.split(",").map(s => s.trim()).filter(Boolean)
+);
+
+// CORS configuration - MUST be first middleware
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  console.log('Request from origin:', origin);
+  
+  if (allowedOrigins.has(origin)) {
+    console.log('CORS: Allowing origin:', origin);
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    res.header('Access-Control-Allow-Credentials', 'true');
+  } else if (!origin) {
+    // Allow requests without origin (like curl)
+    console.log('CORS: Allowing request without origin');
+  } else {
+    console.log('CORS: Blocking origin:', origin);
+  }
+  
+  // Handle preflight requests
+  if (req.method === 'OPTIONS') {
+    console.log('OPTIONS request for:', req.path);
+    return res.sendStatus(200);
+  }
+  
+  next();
+});
+
 const server = createServer(app)
 const io = new Server(server, {
   cors: {
@@ -63,39 +98,6 @@ app.use(helmet({
 app.use(compression())
 app.use(morgan('combined'))
 
-// ==== Konfiguration (läggs FÖRE att vi använder den) ====
-const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173,https://wattr2.onrender.com";
-// Stöd för flera origins kommaseparerat
-const allowedOrigins = new Set(
-  FRONTEND_ORIGIN.split(",").map(s => s.trim()).filter(Boolean)
-);
-
-// CORS configuration - direct approach
-app.use((req, res, next) => {
-  const origin = req.headers.origin;
-  console.log('Request from origin:', origin);
-  
-  if (allowedOrigins.has(origin)) {
-    console.log('CORS: Allowing origin:', origin);
-    res.header('Access-Control-Allow-Origin', origin);
-    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
-    res.header('Access-Control-Allow-Credentials', 'true');
-  } else if (!origin) {
-    // Allow requests without origin (like curl)
-    console.log('CORS: Allowing request without origin');
-  } else {
-    console.log('CORS: Blocking origin:', origin);
-  }
-  
-  // Handle preflight requests
-  if (req.method === 'OPTIONS') {
-    console.log('OPTIONS request for:', req.path);
-    return res.sendStatus(200);
-  }
-  
-  next();
-});
 app.use(express.json({ limit: '10mb' }))
 app.use(express.urlencoded({ extended: true, limit: '10mb' }))
 
