@@ -2046,10 +2046,9 @@ app.get('/api/dashboard/realtime', (req, res) => {
   req.on('close', () => clearInterval(id))
 })
 
-// Simple health check endpoint for Render.com
-app.get('/health', (req, res) => {
-  res.send('ok')
-})
+// Health endpoints for Render deployment
+app.get('/health', (_req, res) => res.send('ok'))
+app.get('/healthz', (_req, res) => res.send('ok'))
 
 // Detailed health check endpoint
 app.get('/api/health', (req, res) => {
@@ -2391,8 +2390,8 @@ app.use('*', (req, res) => {
   })
 })
 
-const PORT = process.env.PORT || 3001
-const HOST = process.env.HOST || '0.0.0.0'
+const PORT = process.env.PORT || 3001   // Render injects PORT
+const HOST = '0.0.0.0'  // Required for Render deployment
 
 // VDV 261 Preconditioning API endpoints
 app.post('/api/vdv261/preconditioning/start', (req, res) => {
@@ -2595,6 +2594,7 @@ const startServer = async () => {
       logger.info('💡 Use POST /api/simulator/start to start the simulator')
       logger.info(`🌐 Server running at http://${HOST}:${PORT}`)
       logger.info(`🏥 Health check available at http://${HOST}:${PORT}/health`)
+      logger.info(`🏥 Healthz check available at http://${HOST}:${PORT}/healthz`)
     })
     
     // Handle server errors
@@ -2609,6 +2609,7 @@ const startServer = async () => {
           logger.info('💡 Use POST /api/simulator/start to start the simulator')
           logger.info(`🌐 Server running at http://${HOST}:${newPort}`)
           logger.info(`🏥 Health check available at http://${HOST}:${newPort}/health`)
+          logger.info(`🏥 Healthz check available at http://${HOST}:${newPort}/healthz`)
         })
       } else {
         logger.error('❌ Server error:', error.message)
