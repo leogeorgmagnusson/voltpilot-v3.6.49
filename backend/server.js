@@ -2072,6 +2072,12 @@ app.get('/api/dashboard/realtime', (req, res) => {
 app.get('/health', (_req, res) => res.send('ok'))
 app.get('/healthz', (_req, res) => res.send('ok'))
 
+// Test CORS endpoint
+app.get('/test-cors', (req, res) => {
+  console.log('Test CORS endpoint called from origin:', req.headers.origin);
+  res.json({ message: 'CORS test', origin: req.headers.origin });
+});
+
 // Detailed health check endpoint
 app.get('/api/health', (req, res) => {
   res.json({
