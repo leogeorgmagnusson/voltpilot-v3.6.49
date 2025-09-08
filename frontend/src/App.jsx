@@ -263,4 +263,4 @@ export default function App() {
       <AppContent />
     </UserProvider>
   )
-}
+}// Force deployment update - Mon Sep  8 23:12:08 CEST 2025
