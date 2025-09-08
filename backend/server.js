@@ -64,7 +64,7 @@ app.use(compression())
 app.use(morgan('combined'))
 
 // ==== Konfiguration (läggs FÖRE att vi använder den) ====
-const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173,https://voltpilot-v3-6-49.onrender.com";
+const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173,https://wattr2.onrender.com";
 // Stöd för flera origins kommaseparerat
 const allowedOrigins = new Set(
   FRONTEND_ORIGIN.split(",").map(s => s.trim()).filter(Boolean)
