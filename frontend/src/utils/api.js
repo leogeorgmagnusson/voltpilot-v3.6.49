@@ -6,13 +6,22 @@ export const getApiUrl = (endpoint) => {
   // Remove leading slash if present
   const cleanEndpoint = endpoint.startsWith('/') ? endpoint.slice(1) : endpoint;
   
+  // Debug logging
+  console.log('API_BASE_URL:', API_BASE_URL);
+  console.log('endpoint:', endpoint);
+  console.log('cleanEndpoint:', cleanEndpoint);
+  
   // If we have a base URL (production), use it
   if (API_BASE_URL) {
-    return `${API_BASE_URL}/${cleanEndpoint}`;
+    const url = `${API_BASE_URL}/${cleanEndpoint}`;
+    console.log('Using production URL:', url);
+    return url;
   }
   
   // For development, use relative path (will use Vite proxy)
-  return `/${cleanEndpoint}`;
+  const url = `/${cleanEndpoint}`;
+  console.log('Using development URL:', url);
+  return url;
 };
 
 // Helper function for API calls
