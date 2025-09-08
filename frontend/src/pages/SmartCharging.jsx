@@ -7,6 +7,7 @@ import SettingsButton from '../components/SettingsButton'
 import ChargingTimeline from '../components/ChargingTimeline'
 import PowerPriceChart from '../components/PowerPriceChart'
 import { ChargingPlanner, generateSampleVehiclePlans, generateSamplePriceSteps } from '../utils/chargingPlanner'
+import { getApiUrl } from '../utils/api'
 
 export default function SmartCharging() {
   const [currentTime, setCurrentTime] = useState(new Date())
@@ -493,7 +494,7 @@ export default function SmartCharging() {
   // VDV 463 - Charging Management System Functions
   const fetchChargingRequests = async () => {
     try {
-      const response = await fetch('/api/vdv463/charging-requests')
+      const response = await fetch(getApiUrl('/api/vdv463/charging-requests'))
       if (response.ok) {
         const data = await response.json()
         setChargingRequests(data.requests || [])
@@ -538,7 +539,7 @@ export default function SmartCharging() {
 
   const processChargingRequest = async (requestId, action) => {
     try {
-      const response = await fetch('/api/vdv463/charging-requests/process', {
+      const response = await fetch(getApiUrl('/api/vdv463/charging-requests/process'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ requestId, action })
@@ -594,7 +595,7 @@ export default function SmartCharging() {
   // VDV 261 - Preconditioning control functions
   const startPreconditioning = async (vehicleId) => {
     try {
-      const response = await fetch('/api/vdv261/preconditioning/start', {
+      const response = await fetch(getApiUrl('/api/vdv261/preconditioning/start'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -635,7 +636,7 @@ export default function SmartCharging() {
 
   const stopPreconditioning = async (vehicleId) => {
     try {
-      const response = await fetch('/api/vdv261/preconditioning/stop', {
+      const response = await fetch(getApiUrl('/api/vdv261/preconditioning/stop'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ vehicleId })

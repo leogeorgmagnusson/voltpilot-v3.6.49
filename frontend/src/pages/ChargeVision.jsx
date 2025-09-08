@@ -6,6 +6,7 @@ import { FiArrowLeft } from 'react-icons/fi'
 import SessionDetailModal from '../components/SessionDetailModal'
 import SettingsButton from '../components/SettingsButton'
 import { useTheme } from '../App'
+import { getApiUrl } from '../utils/api'
 
 // Demo sites data with proper Oslo coordinates and charging site info
 const demoSites = [
@@ -750,7 +751,7 @@ export default function ChargeVision({ siteId, onBack }) {
 
   const fetchActiveSessions = async () => {
     try {
-      const response = await fetch('/api/simulator/status')
+      const response = await fetch(getApiUrl('/api/simulator/status'))
       const data = await response.json()
       
       // Get connector IDs for the current site

@@ -3,6 +3,7 @@ import SessionDetailModal from '../components/SessionDetailModal'
 import { useTheme } from '../App'
 import { useUser } from '../contexts/UserContext'
 import SettingsButton from '../components/SettingsButton'
+import { getApiUrl } from '../utils/api'
 
 export default function Sessions() {
   const [sessions, setSessions] = useState([])
@@ -66,7 +67,7 @@ export default function Sessions() {
         ...(statusFilter && { status: statusFilter })
       })
       
-      const response = await fetch(`/api/sessions?${params}`)
+      const response = await fetch(getApiUrl(`/api/sessions?${params}`))
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`)
       }

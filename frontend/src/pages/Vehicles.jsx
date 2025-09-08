@@ -3,6 +3,7 @@ import { FiTruck, FiBattery, FiZap, FiClock, FiTrendingUp, FiEdit3, FiTrash2, Fi
 import { useTheme } from '../App'
 import { useUser } from '../contexts/UserContext'
 import SettingsButton from '../components/SettingsButton'
+import { getApiUrl } from '../utils/api'
 
 export default function Vehicles() {
   const [vehicles, setVehicles] = useState([])
@@ -262,7 +263,7 @@ export default function Vehicles() {
   // VDV 261 - Preconditioning control functions
   const startPreconditioning = async (vehicleId) => {
     try {
-      const response = await fetch('/api/vdv261/preconditioning/start', {
+      const response = await fetch(getApiUrl('/api/vdv261/preconditioning/start'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -303,7 +304,7 @@ export default function Vehicles() {
 
   const stopPreconditioning = async (vehicleId) => {
     try {
-      const response = await fetch('/api/vdv261/preconditioning/stop', {
+      const response = await fetch(getApiUrl('/api/vdv261/preconditioning/stop'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ vehicleId })

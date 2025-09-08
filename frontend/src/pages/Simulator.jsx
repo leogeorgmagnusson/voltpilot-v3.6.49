@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react'
 import { IoPlay, IoPause, IoSquare, IoSettings, IoRefresh, IoTime, IoStatsChart, IoCalendar, IoFlash, IoBatteryHalf, IoCheckmarkCircle, IoAlertCircle, IoCloseCircle, IoAdd, IoRemove, IoTrash, IoDownload, IoCloudUpload, IoCog, IoEye, IoEyeOff } from 'react-icons/io5'
 import { FiZap, FiTrendingUp, FiActivity, FiBatteryCharging, FiWifi, FiCpu, FiDollarSign, FiDownload, FiCalendar, FiClock, FiChevronLeft, FiBattery, FiTarget, FiUsers, FiMapPin, FiBarChart } from 'react-icons/fi'
 import { useTheme } from '../App'
+import { getApiUrl } from '../utils/api'
 
 export default function Simulator() {
   const [simulatorState, setSimulatorState] = useState({
@@ -86,7 +87,7 @@ export default function Simulator() {
 
   const fetchSimulatorStatus = async () => {
     try {
-      const response = await fetch('/api/simulator/status')
+      const response = await fetch(getApiUrl('/api/simulator/status'))
       if (response.ok) {
         const data = await response.json()
         setSimulatorState(data)
@@ -100,7 +101,7 @@ export default function Simulator() {
   const startSimulator = async () => {
     try {
       setLoading(true)
-      const response = await fetch('/api/simulator/start', { method: 'POST' })
+      const response = await fetch(getApiUrl('/api/simulator/start'), { method: 'POST' })
       if (response.ok) {
         await fetchSimulatorStatus()
       } else {
@@ -116,7 +117,7 @@ export default function Simulator() {
   const startMultipleSessions = async (count) => {
     try {
       setLoading(true)
-      const response = await fetch('/api/simulator/sessions/start-multiple', { 
+      const response = await fetch(getApiUrl('/api/simulator/sessions/start-multiple'), { 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ count })
@@ -136,7 +137,7 @@ export default function Simulator() {
   const stopSimulator = async () => {
     try {
       setLoading(true)
-      const response = await fetch('/api/simulator/stop', { method: 'POST' })
+      const response = await fetch(getApiUrl('/api/simulator/stop'), { method: 'POST' })
       if (response.ok) {
         await fetchSimulatorStatus()
       } else {
@@ -152,7 +153,7 @@ export default function Simulator() {
   const pauseSimulator = async () => {
     try {
       setLoading(true)
-      const response = await fetch('/api/simulator/pause', { method: 'POST' })
+      const response = await fetch(getApiUrl('/api/simulator/pause'), { method: 'POST' })
       if (response.ok) {
         await fetchSimulatorStatus()
       } else {
@@ -168,7 +169,7 @@ export default function Simulator() {
   const resumeSimulator = async () => {
     try {
       setLoading(true)
-      const response = await fetch('/api/simulator/resume', { method: 'POST' })
+      const response = await fetch(getApiUrl('/api/simulator/resume'), { method: 'POST' })
       if (response.ok) {
         await fetchSimulatorStatus()
       } else {
@@ -319,7 +320,7 @@ export default function Simulator() {
   const resetSimulator = async () => {
     try {
       setLoading(true)
-      const response = await fetch('/api/simulator/reset', { method: 'POST' })
+      const response = await fetch(getApiUrl('/api/simulator/reset'), { method: 'POST' })
       if (response.ok) {
         await fetchSimulatorStatus()
         setSelectedPreset('')
@@ -336,7 +337,7 @@ export default function Simulator() {
 
   const exportSimulationData = async () => {
     try {
-      const response = await fetch('/api/export/data?type=sessions&format=json')
+      const response = await fetch(getApiUrl('/api/export/data?type=sessions&format=json'))
       if (response.ok) {
         const data = await response.json()
         const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
@@ -395,7 +396,7 @@ export default function Simulator() {
 
   const fetchAnalytics = async () => {
     try {
-      const response = await fetch('/api/revenue/analytics?days=7')
+      const response = await fetch(getApiUrl('/api/revenue/analytics?days=7'))
       if (response.ok) {
         const data = await response.json()
         setAnalyticsData(data)

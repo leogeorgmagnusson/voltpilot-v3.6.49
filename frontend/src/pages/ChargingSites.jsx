@@ -5,6 +5,7 @@ import { FiMapPin, FiZap, FiUsers, FiClock, FiTrendingUp, FiArrowRight, FiSearch
 import { useTheme } from '../App'
 import { useUser } from '../contexts/UserContext'
 import SettingsButton from '../components/SettingsButton'
+import { getApiUrl } from '../utils/api'
 
 // Custom zoom control component
 function CustomZoomControl({ isDark }) {
@@ -193,7 +194,7 @@ export default function ChargingSites({ onSiteClick }) {
         setGeocodingInProgress(true)
         
         // Try to fetch real data from backend
-        const response = await fetch('/api/connectors')
+        const response = await fetch(getApiUrl('/api/connectors'))
         if (response.ok) {
           const data = await response.json()
           const realSites = await processConnectorDataToSites(data.connectors)
