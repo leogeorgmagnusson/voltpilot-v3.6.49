@@ -370,7 +370,6 @@ export default function ChargeVision({ siteId, onBack }) {
   // Calculate satellite positions relative to the new map center
   const getSatelliteCoordinates = (satellite, originalSiteCenter, newCenter) => {
     if (!newCenter || !originalSiteCenter) {
-      console.log('getSatelliteCoordinates: Using original coordinates', satellite.coordinates)
       return satellite.coordinates
     }
     
@@ -380,7 +379,6 @@ export default function ChargeVision({ siteId, onBack }) {
     
     // Apply offset to new center
     const newPosition = [newCenter[0] + latOffset, newCenter[1] + lngOffset]
-    console.log(`getSatelliteCoordinates: ${satellite.id} moved from [${satellite.coordinates}] to [${newPosition}]`)
     return newPosition
   }
 
@@ -406,7 +404,6 @@ export default function ChargeVision({ siteId, onBack }) {
       // Merge saved data with base site, or use currentSiteData if available
       const siteDataToUse = savedSiteData || currentSiteData
       if (siteDataToUse) {
-        console.log('Merging site data:', { baseSite, siteDataToUse })
         return {
           ...baseSite,
           ...siteDataToUse,
@@ -1281,7 +1278,6 @@ export default function ChargeVision({ siteId, onBack }) {
                             )}
 
                             {/* Satellite Charger Markers */}
-                        {console.log('Rendering satellites for site:', site.id, 'satellites count:', site.satellites?.length, 'satellites:', site.satellites)}
                         {site.satellites?.map((satellite, satelliteIndex) => {
                               // Map satellite to numeric connector IDs for this site
                               const siteConnectorIds = getSiteConnectorIds(selectedSite.id)
@@ -1300,7 +1296,6 @@ export default function ChargeVision({ siteId, onBack }) {
                           const defaultPosition = getSatelliteCoordinates(satellite, originalSite?.coordinates, mapCenter)
                           const position = satellitePositions[satellite.id] || defaultPosition
                           
-                          console.log(`Satellite ${satellite.id}: originalSite=${originalSite?.coordinates}, mapCenter=${mapCenter}, position=${position}`)
                               
                               return (
                                 <Marker 
