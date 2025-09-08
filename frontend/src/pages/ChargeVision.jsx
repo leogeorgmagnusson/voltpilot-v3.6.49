@@ -30,7 +30,7 @@ const demoSites = [
     satellites: [
       {
         id: 'SAT1',
-        coordinates: [59.9141, 10.7524],
+        coordinates: [56.2433, 12.8619],
         emoji: '🛰️',
     connectors: [
           { id: 'C1', status: 'Charging', vehicle: 'Tesla Model 3', power: 75, soc: 65, energy: 12.5 }
@@ -38,7 +38,7 @@ const demoSites = [
       },
       {
         id: 'SAT2', 
-        coordinates: [59.9137, 10.7520],
+        coordinates: [56.2429, 12.8615],
         emoji: '🛰️',
         connectors: [
           { id: 'C2', status: 'Charging', vehicle: 'Nissan Leaf', power: 50, soc: 45, energy: 8.2 }
@@ -46,7 +46,7 @@ const demoSites = [
       },
       {
         id: 'SAT3',
-        coordinates: [59.9143, 10.7520],
+        coordinates: [56.2435, 12.8615],
         emoji: '🛰️',
         connectors: [
           { id: 'C3', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -54,7 +54,7 @@ const demoSites = [
       },
       {
         id: 'SAT4',
-        coordinates: [59.9135, 10.7524],
+        coordinates: [56.2427, 12.8619],
         emoji: '🛰️',
         connectors: [
       { id: 'C4', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -62,7 +62,7 @@ const demoSites = [
       },
       {
         id: 'SAT5',
-        coordinates: [59.9141, 10.7518],
+        coordinates: [56.2433, 12.8613],
         emoji: '🛰️',
         connectors: [
           { id: 'C5', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -70,7 +70,7 @@ const demoSites = [
       },
       {
         id: 'SAT6',
-        coordinates: [59.9137, 10.7526],
+        coordinates: [56.2429, 12.8621],
         emoji: '🛰️',
         connectors: [
           { id: 'C6', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -83,7 +83,7 @@ const demoSites = [
     name: 'Farhult',
     address: 'Farhultsvägen 111, 263 93 Farhult',
     operator: 'WATTR',
-    coordinates: [56.2431, 12.8617],
+    coordinates: [56.2500, 12.8700],
     activeSessions: 3,
     totalPower: 120,
     type: 'satellite',
@@ -98,7 +98,7 @@ const demoSites = [
     satellites: [
       {
         id: 'SAT1',
-        coordinates: [59.9202, 10.7602],
+        coordinates: [56.2502, 12.8702],
         emoji: '🛰️',
         connectors: [
           { id: 'C1', status: 'Charging', vehicle: 'BMW i3', power: 60, soc: 80, energy: 15.2 }
@@ -106,7 +106,7 @@ const demoSites = [
       },
       {
         id: 'SAT2', 
-        coordinates: [59.9198, 10.7598],
+        coordinates: [56.2498, 12.8698],
         emoji: '🛰️',
         connectors: [
           { id: 'C2', status: 'Charging', vehicle: 'Audi e-tron', power: 50, soc: 65, energy: 12.8 }
@@ -114,7 +114,7 @@ const demoSites = [
       },
       {
         id: 'SAT3',
-        coordinates: [59.9204, 10.7598],
+        coordinates: [56.2504, 12.8698],
         emoji: '🛰️',
         connectors: [
           { id: 'C3', status: 'Charging', vehicle: 'Volkswagen ID.4', power: 40, soc: 45, energy: 8.5 }
@@ -122,7 +122,7 @@ const demoSites = [
       },
       {
         id: 'SAT4',
-        coordinates: [59.9196, 10.7602],
+        coordinates: [56.2496, 12.8702],
         emoji: '🛰️',
         connectors: [
           { id: 'C4', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -130,7 +130,7 @@ const demoSites = [
       },
       {
         id: 'SAT5',
-        coordinates: [59.9202, 10.7596],
+        coordinates: [56.2502, 12.8696],
         emoji: '🛰️',
         connectors: [
           { id: 'C5', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -138,7 +138,7 @@ const demoSites = [
       },
       {
         id: 'SAT6',
-        coordinates: [59.9198, 10.7604],
+        coordinates: [56.2498, 12.8704],
         emoji: '🛰️',
         connectors: [
           { id: 'C6', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -166,7 +166,7 @@ const demoSites = [
     satellites: [
       {
         id: 'SAT1',
-        coordinates: [59.9302, 10.7202],
+        coordinates: [56.2002, 12.5502],
         emoji: '🛰️',
     connectors: [
           { id: 'C1', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -174,7 +174,7 @@ const demoSites = [
       },
       {
         id: 'SAT2', 
-        coordinates: [59.9298, 10.7198],
+        coordinates: [56.1998, 12.5498],
         emoji: '🛰️',
         connectors: [
           { id: 'C2', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -182,7 +182,7 @@ const demoSites = [
       },
       {
         id: 'SAT3',
-        coordinates: [59.9304, 10.7198],
+        coordinates: [56.2004, 12.5498],
         emoji: '🛰️',
         connectors: [
       { id: 'C3', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -190,7 +190,7 @@ const demoSites = [
       },
       {
         id: 'SAT4',
-        coordinates: [59.9296, 10.7202],
+        coordinates: [56.1996, 12.5502],
         emoji: '🛰️',
         connectors: [
           { id: 'C4', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -198,7 +198,7 @@ const demoSites = [
       },
       {
         id: 'SAT5',
-        coordinates: [59.9302, 10.7196],
+        coordinates: [56.2002, 12.5496],
         emoji: '🛰️',
         connectors: [
           { id: 'C5', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
@@ -206,7 +206,7 @@ const demoSites = [
       },
       {
         id: 'SAT6',
-        coordinates: [59.9298, 10.7204],
+        coordinates: [56.1998, 12.5504],
         emoji: '🛰️',
         connectors: [
           { id: 'C6', status: 'Available', vehicle: null, power: 0, soc: null, energy: 0 }
