@@ -100,11 +100,11 @@ export default function ChargingSites({ onSiteClick }) {
   const demoSites = [
     {
       id: 1,
-      name: 'Espa Charging Hub - Storgata',
-      description: 'Urban shopping center location',
-      address: 'Storgata 123, Oslo',
+      name: 'Ängelholm',
+      description: 'Ängelholm charging location',
+      address: 'Åkerslundsgatan 46, 262 73 Ängelholm',
       operator: 'Espa',
-      coordinates: [59.9139, 10.7522],
+      coordinates: [56.2431, 12.8617],
       type: 'hub',
       status: 'active',
       totalConnectors: 6,
@@ -117,8 +117,8 @@ export default function ChargingSites({ onSiteClick }) {
       features: ['Fast Charging', 'Payment Terminal', 'Restrooms', 'WiFi'],
       operatingHours: '24/7',
       contactInfo: {
-        phone: '+47 22 00 00 00',
-        email: 'downtown@espa.no'
+        phone: '+46 431 00 00 00',
+        email: 'angelholm@espa.se'
       },
       statistics: {
         totalSessions: 1247,
@@ -129,11 +129,11 @@ export default function ChargingSites({ onSiteClick }) {
     },
     {
       id: 2,
-      name: 'Satellite Charger - Grünerløkka',
-      description: 'Corporate office area',
-      address: 'Thorvald Meyers gate 45, Oslo',
+      name: 'Farhult',
+      description: 'Farhult charging location',
+      address: 'Farhultsvägen 111, 263 93 Farhult',
       operator: 'WATTR',
-      coordinates: [59.9200, 10.7600],
+      coordinates: [56.2431, 12.8617],
       type: 'satellite',
       status: 'active',
       totalConnectors: 6,
@@ -146,8 +146,8 @@ export default function ChargingSites({ onSiteClick }) {
       features: ['Satellite Charging', 'Mobile App', 'Reservation System'],
       operatingHours: '06:00 - 22:00',
       contactInfo: {
-        phone: '+47 22 00 00 01',
-        email: 'business@wattr.no'
+        phone: '+46 431 00 00 01',
+        email: 'farhult@wattr.se'
       },
       statistics: {
         totalSessions: 892,
@@ -158,25 +158,25 @@ export default function ChargingSites({ onSiteClick }) {
     },
     {
       id: 3,
-      name: 'Fast Charging Hub - Majorstuen',
-      description: 'Interstate highway service area',
-      address: 'Kirkeveien 166, Oslo',
+      name: 'Höganäs',
+      description: 'Höganäs charging location',
+      address: 'Centralgatan 45, 263 31 Höganäs',
       operator: 'Circle K',
-      coordinates: [59.9300, 10.7200],
+      coordinates: [56.2000, 12.5500],
       type: 'hub',
-      status: 'maintenance',
-      totalConnectors: 3,
-      availableConnectors: 0,
+      status: 'active',
+      totalConnectors: 6,
+      availableConnectors: 6,
       activeSessions: 0,
-      totalPower: 200,
+      totalPower: 150,
       currentPower: 0,
       utilizationRate: 0,
       lastUpdated: new Date().toISOString(),
       features: ['Ultra-Fast Charging', 'Convenience Store', 'Restaurant', 'Parking'],
       operatingHours: '24/7',
       contactInfo: {
-        phone: '+47 22 00 00 02',
-        email: 'highway@circlek.no'
+        phone: '+46 42 00 00 02',
+        email: 'hoganas@circlek.se'
       },
       statistics: {
         totalSessions: 634,

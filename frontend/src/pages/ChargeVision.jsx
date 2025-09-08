@@ -8,14 +8,14 @@ import SettingsButton from '../components/SettingsButton'
 import { useTheme } from '../App'
 import { getApiUrl } from '../utils/api'
 
-// Demo sites data with proper Oslo coordinates and charging site info
+// Demo sites data with proper Swedish coordinates and charging site info
 const demoSites = [
   {
     id: 1,
-    name: 'Espa Charging Hub - Storgata',
-    address: 'Storgata 123, Oslo',
+    name: 'Ängelholm',
+    address: 'Åkerslundsgatan 46, 262 73 Ängelholm',
     operator: 'Espa',
-    coordinates: [59.9139, 10.7522],
+    coordinates: [56.2431, 12.8617],
     activeSessions: 2,
     totalPower: 150,
     type: 'satellite',
@@ -80,10 +80,10 @@ const demoSites = [
   },
   {
     id: 2,
-    name: 'Satellite Charger - Grünerløkka',
-    address: 'Thorvald Meyers gate 45, Oslo',
+    name: 'Farhult',
+    address: 'Farhultsvägen 111, 263 93 Farhult',
     operator: 'WATTR',
-    coordinates: [59.9200, 10.7600],
+    coordinates: [56.2431, 12.8617],
     activeSessions: 3,
     totalPower: 120,
     type: 'satellite',
@@ -148,18 +148,18 @@ const demoSites = [
   },
   {
     id: 3,
-    name: 'Fast Charging Hub - Majorstuen',
-    address: 'Kirkeveien 166, Oslo',
+    name: 'Höganäs',
+    address: 'Centralgatan 45, 263 31 Höganäs',
     operator: 'Circle K',
-    coordinates: [59.9300, 10.7200],
+    coordinates: [56.2000, 12.5500],
     activeSessions: 0,
-    totalPower: 200,
+    totalPower: 150,
     type: 'satellite',
     emoji: '🏪',
     powerUnit: { 
       id: 'PU3', 
       status: 'Idle', 
-      power: 200, 
+      power: 150, 
       temperature: 38,
       emoji: '⚡'
     },
