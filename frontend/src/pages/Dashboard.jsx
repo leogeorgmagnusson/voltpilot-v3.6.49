@@ -26,6 +26,7 @@ export default function Dashboard() {
   const [historicalSessions, setHistoricalSessions] = useState([])
   const [hasRealData, setHasRealData] = useState(false)
   const [showNetworkModal, setShowNetworkModal] = useState(false)
+  const [networkData, setNetworkData] = useState(null)
   const [sessionsLoading, setSessionsLoading] = useState(true)
   const { isDark } = useTheme()
   const { hasPermission } = useUser()
@@ -55,6 +56,19 @@ export default function Dashboard() {
     showSystemHealth: true,
     showLeaderboard: true,
   })
+
+  // Fetch network diagnostics data
+  const fetchNetworkData = async () => {
+    try {
+      const response = await fetch('/api/network/diagnostics')
+      if (response.ok) {
+        const data = await response.json()
+        setNetworkData(data)
+      }
+    } catch (error) {
+      console.error('Failed to fetch network data:', error)
+    }
+  }
 
   useEffect(() => {
     fetchDashboardData()
@@ -1603,7 +1617,10 @@ export default function Dashboard() {
                   ? 'bg-sky-900/50 text-sky-300 border-sky-700' 
                   : 'bg-sky-50 text-sky-700 border-sky-200'
               }`}
-              onClick={() => setShowNetworkModal(true)}
+              onClick={() => {
+                fetchNetworkData()
+                setShowNetworkModal(true)
+              }}
             >
               <div className='text-xs opacity-80'>Network</div>
               <div className='text-lg font-semibold'>OK</div>
@@ -1661,6 +1678,204 @@ export default function Dashboard() {
         </div>
         )}
       </div>
+
+      {/* Network Diagnostics Modal */}
+      {showNetworkModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+          <div className={`rounded-2xl shadow-xl max-w-4xl w-full max-h-[90vh] overflow-y-auto ${
+            isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'
+          } border`}>
+            <div className={`p-6 border-b ${
+              isDark ? 'border-slate-700' : 'border-slate-200'
+            }`}>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <FiWifi className="text-blue-500 text-xl" />
+                  <h2 className={`text-xl font-semibold ${
+                    isDark ? 'text-white' : 'text-gray-900'
+                  }`}>
+                    Network Diagnostics
+                  </h2>
+                </div>
+                <button
+                  onClick={() => setShowNetworkModal(false)}
+                  className={`p-2 rounded-lg transition-colors ${
+                    isDark 
+                      ? 'hover:bg-slate-700 text-slate-400 hover:text-white' 
+                      : 'hover:bg-slate-100 text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <FiChevronLeft className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+            
+            <div className="p-6">
+              {networkData ? (
+                <div className="space-y-6">
+                  {/* Connection Status */}
+                  <div className={`rounded-xl p-4 ${
+                    isDark ? 'bg-slate-700' : 'bg-slate-50'
+                  }`}>
+                    <h3 className={`font-semibold mb-3 ${
+                      isDark ? 'text-white' : 'text-gray-900'
+                    }`}>Connection Status</h3>
+                    <div className="grid grid-cols-2 gap-4 text-sm">
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Status:</span>
+                        <span className={`ml-2 font-medium ${
+                          networkData.connection.status === 'Connected' 
+                            ? 'text-green-500' 
+                            : 'text-red-500'
+                        }`}>
+                          {networkData.connection.status}
+                        </span>
+                      </div>
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Protocol:</span>
+                        <span className={`ml-2 ${
+                          isDark ? 'text-white' : 'text-gray-900'
+                        }`}>{networkData.connection.protocol}</span>
+                      </div>
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Port:</span>
+                        <span className={`ml-2 ${
+                          isDark ? 'text-white' : 'text-gray-900'
+                        }`}>{networkData.connection.port}</span>
+                      </div>
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Latency:</span>
+                        <span className={`ml-2 ${
+                          isDark ? 'text-white' : 'text-gray-900'
+                        }`}>{networkData.connection.latency}ms</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* SIM Card Info */}
+                  <div className={`rounded-xl p-4 ${
+                    isDark ? 'bg-slate-700' : 'bg-slate-50'
+                  }`}>
+                    <h3 className={`font-semibold mb-3 ${
+                      isDark ? 'text-white' : 'text-gray-900'
+                    }`}>SIM Card Information</h3>
+                    <div className="grid grid-cols-2 gap-4 text-sm">
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Operator:</span>
+                        <span className={`ml-2 ${
+                          isDark ? 'text-white' : 'text-gray-900'
+                        }`}>{networkData.simCard.operator}</span>
+                      </div>
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Network Type:</span>
+                        <span className={`ml-2 ${
+                          isDark ? 'text-white' : 'text-gray-900'
+                        }`}>{networkData.simCard.networkType}</span>
+                      </div>
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Signal Strength:</span>
+                        <span className={`ml-2 font-medium ${
+                          networkData.simCard.signalStrength > 80 
+                            ? 'text-green-500' 
+                            : networkData.simCard.signalStrength > 60 
+                            ? 'text-yellow-500' 
+                            : 'text-red-500'
+                        }`}>
+                          {networkData.simCard.signalStrength}%
+                        </span>
+                      </div>
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Data Usage:</span>
+                        <span className={`ml-2 ${
+                          isDark ? 'text-white' : 'text-gray-900'
+                        }`}>
+                          {networkData.simCard.dataUsage.current}MB / {networkData.simCard.dataUsage.limit}MB
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Data Transmission */}
+                  <div className={`rounded-xl p-4 ${
+                    isDark ? 'bg-slate-700' : 'bg-slate-50'
+                  }`}>
+                    <h3 className={`font-semibold mb-3 ${
+                      isDark ? 'text-white' : 'text-gray-900'
+                    }`}>Data Transmission</h3>
+                    <div className="grid grid-cols-2 gap-4 text-sm">
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Bytes Received:</span>
+                        <span className={`ml-2 ${
+                          isDark ? 'text-white' : 'text-gray-900'
+                        }`}>
+                          {(networkData.dataTransmission.bytesReceived / 1024 / 1024).toFixed(2)} MB
+                        </span>
+                      </div>
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Bytes Sent:</span>
+                        <span className={`ml-2 ${
+                          isDark ? 'text-white' : 'text-gray-900'
+                        }`}>
+                          {(networkData.dataTransmission.bytesSent / 1024 / 1024).toFixed(2)} MB
+                        </span>
+                      </div>
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Packets Received:</span>
+                        <span className={`ml-2 ${
+                          isDark ? 'text-white' : 'text-gray-900'
+                        }`}>{networkData.dataTransmission.packetsReceived.toLocaleString()}</span>
+                      </div>
+                      <div>
+                        <span className={`opacity-70 ${
+                          isDark ? 'text-slate-300' : 'text-gray-600'
+                        }`}>Errors:</span>
+                        <span className={`ml-2 font-medium ${
+                          networkData.dataTransmission.errors === 0 
+                            ? 'text-green-500' 
+                            : 'text-red-500'
+                        }`}>
+                          {networkData.dataTransmission.errors}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-center py-8">
+                  <div className={`text-center ${
+                    isDark ? 'text-slate-400' : 'text-gray-500'
+                  }`}>
+                    <FiWifi className="w-8 h-8 mx-auto mb-2 opacity-50" />
+                    <p>Loading network diagnostics...</p>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
