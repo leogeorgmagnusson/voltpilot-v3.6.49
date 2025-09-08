@@ -70,40 +70,31 @@ const allowedOrigins = new Set(
   FRONTEND_ORIGIN.split(",").map(s => s.trim()).filter(Boolean)
 );
 
-// CORS configuration - simplified for reliability
-app.use(
-  cors({
-    origin: (origin, cb) => {
-      console.log('CORS request from origin:', origin);
-      if (!origin) return cb(null, true);
-      if (allowedOrigins.has(origin)) {
-        console.log('CORS: Allowing origin:', origin);
-        return cb(null, true);
-      }
-      console.log('CORS: Blocking origin:', origin);
-      return cb(null, false);
-    },
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
-    preflightContinue: false,
-    optionsSuccessStatus: 200
-  })
-);
-
-// Handle preflight requests explicitly
-app.options('*', (req, res) => {
-  console.log('OPTIONS request for:', req.path, 'from origin:', req.headers.origin);
+// CORS configuration - direct approach
+app.use((req, res, next) => {
   const origin = req.headers.origin;
+  console.log('Request from origin:', origin);
+  
   if (allowedOrigins.has(origin)) {
+    console.log('CORS: Allowing origin:', origin);
     res.header('Access-Control-Allow-Origin', origin);
     res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
     res.header('Access-Control-Allow-Credentials', 'true');
-    res.sendStatus(200);
+  } else if (!origin) {
+    // Allow requests without origin (like curl)
+    console.log('CORS: Allowing request without origin');
   } else {
-    res.sendStatus(403);
+    console.log('CORS: Blocking origin:', origin);
   }
+  
+  // Handle preflight requests
+  if (req.method === 'OPTIONS') {
+    console.log('OPTIONS request for:', req.path);
+    return res.sendStatus(200);
+  }
+  
+  next();
 });
 app.use(express.json({ limit: '10mb' }))
 app.use(express.urlencoded({ extended: true, limit: '10mb' }))
