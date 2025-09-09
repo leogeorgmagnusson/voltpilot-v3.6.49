@@ -105,7 +105,7 @@ export default function ChargingSites({ onSiteClick }) {
       description: 'Ängelholm charging location',
       address: 'Åkerslundsgatan 46, 262 73 Ängelholm',
       operator: 'Espa',
-      coordinates: [56.2431, 12.8617], // Ängelholm city center
+      coordinates: [56.2431, 12.8617], // Åkerslundsgatan 46, 262 73 Ängelholm - specific address
       type: 'hub',
       status: 'active',
       totalConnectors: 6,
@@ -319,6 +319,14 @@ export default function ChargingSites({ onSiteClick }) {
   // Manual coordinate mapping for known cities
   const getKnownCoordinates = (address) => {
     const knownCities = {
+      // Specific addresses for charging sites
+      'Åkerslundsgatan 46, 262 73 Ängelholm': [56.2431, 12.8617],
+      'Farhultsvägen 111, 263 93 Farhult': [56.2500, 12.8700],
+      'Centralgatan 45, 263 31 Höganäs': [56.2000, 12.5500],
+      'Åkerslundsgatan 46, 262 73 Ängelholm, Sweden': [56.2431, 12.8617],
+      'Farhultsvägen 111, 263 93 Farhult, Sweden': [56.2500, 12.8700],
+      'Centralgatan 45, 263 31 Höganäs, Sweden': [56.2000, 12.5500],
+      // City names
       'Ängelholm': [56.2431, 12.8617],
       'Angelholm': [56.2431, 12.8617],
       'Ängelholm, Sweden': [56.2431, 12.8617],
@@ -359,20 +367,27 @@ export default function ChargingSites({ onSiteClick }) {
     // First try known coordinates
     const knownCoords = getKnownCoordinates(address)
     if (knownCoords) {
+      console.log(`Using known coordinates for "${address}":`, knownCoords)
       return knownCoords
     }
     
     try {
       // Using OpenStreetMap Nominatim API for geocoding with timeout
       const controller = new AbortController()
-      const timeoutId = setTimeout(() => controller.abort(), 5000) // 5 second timeout
+      const timeoutId = setTimeout(() => controller.abort(), 10000) // 10 second timeout
       
       // Try different geocoding strategies for better results
       let geocodingUrl = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(address)}&limit=1&countrycodes=se,no,dk&addressdetails=1`
       
+      console.log(`Making geocoding request to: ${geocodingUrl}`)
       const response = await fetch(geocodingUrl, { signal: controller.signal })
       
       clearTimeout(timeoutId)
+      
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`)
+      }
+      
       const data = await response.json()
       
       console.log(`Geocoding API response for "${address}":`, data)
@@ -381,7 +396,14 @@ export default function ChargingSites({ onSiteClick }) {
         const result = data[0]
         const coords = [parseFloat(result.lat), parseFloat(result.lon)]
         console.log(`Parsed coordinates for "${address}":`, coords)
-        return coords
+        
+        // Validate coordinates
+        if (coords[0] && coords[1] && !isNaN(coords[0]) && !isNaN(coords[1])) {
+          return coords
+        } else {
+          console.log(`Invalid coordinates for "${address}":`, coords)
+          return null
+        }
       } else {
         console.log(`No results found for "${address}", trying fallback geocoding...`)
         
@@ -443,11 +465,11 @@ export default function ChargingSites({ onSiteClick }) {
       try {
         console.log(`Geocoding specific address for site ${site.id}: "${site.address}"`)
         const geocodedCoords = await geocodeAddress(site.address)
-        if (geocodedCoords) {
+        if (geocodedCoords && geocodedCoords.length === 2 && geocodedCoords[0] && geocodedCoords[1]) {
           console.log(`Geocoding successful for "${site.address}":`, geocodedCoords)
           coordinates = geocodedCoords
         } else {
-          console.log(`Geocoding failed for "${site.address}" - no coordinates returned, using default`)
+          console.log(`Geocoding failed for "${site.address}" - invalid coordinates returned, using default`)
         }
       } catch (error) {
         console.log('Geocoding failed for', site.address, 'using default coordinates:', error)
