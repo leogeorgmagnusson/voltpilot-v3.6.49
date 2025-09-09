@@ -202,6 +202,10 @@ export default function ChargingSites({ onSiteClick }) {
       localStorage.removeItem('geocoded_coords_1')
       localStorage.removeItem('geocoded_coords_2')
       localStorage.removeItem('geocoded_coords_3')
+      // Clear custom geocoded coordinates cache
+      localStorage.removeItem('custom_geocoded_coords_1')
+      localStorage.removeItem('custom_geocoded_coords_2')
+      localStorage.removeItem('custom_geocoded_coords_3')
       loadSitesData(true)
     }, 500) // Small delay to ensure component is fully mounted
     return () => clearTimeout(timer)
@@ -475,6 +479,24 @@ export default function ChargingSites({ onSiteClick }) {
     return null
   }
 
+  // Load custom geocoded coordinates from localStorage
+  const loadCustomGeocodedCoordinates = (siteId) => {
+    try {
+      const key = `custom_geocoded_coords_${siteId}`
+      const saved = localStorage.getItem(key)
+      if (saved) {
+        const geocodedData = JSON.parse(saved)
+        console.log(`Loaded custom geocoded coordinates for site ${siteId}:`, geocodedData)
+        return geocodedData.coordinates
+      } else {
+        console.log(`No custom geocoded coordinates found for site ${siteId}`)
+      }
+    } catch (error) {
+      console.error('Error loading custom geocoded coordinates:', error)
+    }
+    return null
+  }
+
   // Process demo sites with custom site information (with smart geocoding)
   const processDemoSitesWithCustomInfo = async () => {
     const processedSites = []
@@ -483,12 +505,41 @@ export default function ChargingSites({ onSiteClick }) {
       const customSiteInfo = loadCustomSiteInfo(site.id)
       let coordinates = site.coordinates
       
-      // First check if we have saved geocoded coordinates
-      const savedCoords = loadGeocodedCoordinates(site.id)
-      if (savedCoords) {
-        console.log(`Using saved geocoded coordinates for site ${site.id}:`, savedCoords)
-        coordinates = savedCoords
+      // First check if we have custom geocoded coordinates (highest priority)
+      const customGeocodedCoords = loadCustomGeocodedCoordinates(site.id)
+      if (customGeocodedCoords) {
+        console.log(`Using custom geocoded coordinates for site ${site.id}:`, customGeocodedCoords)
+        coordinates = customGeocodedCoords
+      } else if (customSiteInfo.address && customSiteInfo.address !== site.address) {
+        // If custom address is provided, geocode it immediately
+        try {
+          console.log(`Geocoding custom address for site ${site.id}: "${customSiteInfo.address}"`)
+          const geocodedCoords = await geocodeAddress(customSiteInfo.address)
+          if (geocodedCoords && geocodedCoords.length === 2 && geocodedCoords[0] && geocodedCoords[1]) {
+            console.log(`Geocoding successful for "${customSiteInfo.address}":`, geocodedCoords)
+            coordinates = geocodedCoords
+            
+            // Save custom address geocoded coordinates to localStorage
+            const customGeocodedKey = `custom_geocoded_coords_${site.id}`
+            localStorage.setItem(customGeocodedKey, JSON.stringify({
+              address: customSiteInfo.address,
+              coordinates: geocodedCoords,
+              timestamp: new Date().toISOString()
+            }))
+            console.log(`Saved custom address geocoded coordinates to localStorage for site ${site.id}`)
+          } else {
+            console.log(`Geocoding failed for "${customSiteInfo.address}" - invalid coordinates returned`)
+          }
+        } catch (error) {
+          console.log('Geocoding failed for', customSiteInfo.address, 'using default coordinates:', error)
+        }
       } else {
+        // Check if we have saved geocoded coordinates for default address
+        const savedCoords = loadGeocodedCoordinates(site.id)
+        if (savedCoords) {
+          console.log(`Using saved geocoded coordinates for site ${site.id}:`, savedCoords)
+          coordinates = savedCoords
+        } else {
         // Always try to geocode the specific address for accurate coordinates
         try {
           console.log(`Geocoding specific address for site ${site.id}: "${site.address}"`)
@@ -510,22 +561,6 @@ export default function ChargingSites({ onSiteClick }) {
           }
         } catch (error) {
           console.log('Geocoding failed for', site.address, 'using default coordinates:', error)
-        }
-      }
-      
-      // If custom address is provided and different from original, geocode it
-      if (customSiteInfo.address && customSiteInfo.address !== site.address) {
-        try {
-          console.log(`Geocoding custom address for site ${site.id}: "${customSiteInfo.address}"`)
-          const geocodedCoords = await geocodeAddress(customSiteInfo.address)
-          if (geocodedCoords) {
-            console.log(`Geocoding successful for "${customSiteInfo.address}":`, geocodedCoords)
-            coordinates = geocodedCoords
-          } else {
-            console.log(`Geocoding failed for "${customSiteInfo.address}" - no coordinates returned`)
-          }
-        } catch (error) {
-          console.log('Geocoding failed for', customSiteInfo.address, 'using default coordinates:', error)
         }
       }
       
