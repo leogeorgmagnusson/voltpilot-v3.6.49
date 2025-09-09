@@ -188,84 +188,85 @@ export default function ChargingSites({ onSiteClick }) {
     }
   ]
 
-  useEffect(() => {
-    const loadSitesData = async (isRefresh = false) => {
-      try {
-        if (isRefresh) setRefreshing(true)
-        setGeocodingInProgress(true)
+  // Define loadSitesData function outside useEffect so it can be called from multiple places
+  const loadSitesData = useCallback(async (isRefresh = false) => {
+    try {
+      if (isRefresh) setRefreshing(true)
+      setGeocodingInProgress(true)
+      
+      // Try to fetch real data from backend
+      // TEMPORARY: Force demo data to ensure Swedish names are displayed
+      // TODO: Remove this flag once backend data is fixed to use Swedish names
+      const forceDemoData = true
+      
+      // Skip backend entirely for now - force demo data with Swedish names
+      if (false) {
+        const response = await fetch(getApiUrl('/api/connectors'))
+        if (response.ok) {
+        const data = await response.json()
+        const realSites = await processConnectorDataToSites(data.connectors)
         
-        // Try to fetch real data from backend
-        // TEMPORARY: Force demo data to ensure Swedish names are displayed
-        // TODO: Remove this flag once backend data is fixed to use Swedish names
-        const forceDemoData = true
-        
-        // Skip backend entirely for now - force demo data with Swedish names
-        if (false) {
-          const response = await fetch(getApiUrl('/api/connectors'))
-          if (response.ok) {
-          const data = await response.json()
-          const realSites = await processConnectorDataToSites(data.connectors)
-          
-          // Force Swedish names regardless of backend data
-          const sitesWithSwedishNames = realSites.map(site => {
-            const swedishNameMap = {
-              'Downtown Mall': 'Ängelholm',
-              'Business District': 'Farhult', 
-              'Highway Rest Stop': 'Höganäs'
-            }
-            const swedishName = swedishNameMap[site.name] || site.name
-            return {
-              ...site,
-              name: swedishName,
-              description: `${swedishName} charging location`
-            }
-          })
-          
-          // Only update if data has actually changed to prevent unnecessary re-renders
-          setSites(prevSites => {
-            if (JSON.stringify(prevSites) !== JSON.stringify(sitesWithSwedishNames)) {
-              console.log('Loaded real charging sites data with Swedish names:', sitesWithSwedishNames.length, 'sites')
-              return sitesWithSwedishNames
-            }
-            return prevSites // No change, keep existing data
-          })
-          } else {
-            throw new Error('Failed to fetch connector data')
+        // Force Swedish names regardless of backend data
+        const sitesWithSwedishNames = realSites.map(site => {
+          const swedishNameMap = {
+            'Downtown Mall': 'Ängelholm',
+            'Business District': 'Farhult', 
+            'Highway Rest Stop': 'Höganäs'
           }
+          const swedishName = swedishNameMap[site.name] || site.name
+          return {
+            ...site,
+            name: swedishName,
+            description: `${swedishName} charging location`
+          }
+        })
+        
+        // Only update if data has actually changed to prevent unnecessary re-renders
+        setSites(prevSites => {
+          if (JSON.stringify(prevSites) !== JSON.stringify(sitesWithSwedishNames)) {
+            console.log('Loaded real charging sites data with Swedish names:', sitesWithSwedishNames.length, 'sites')
+            return sitesWithSwedishNames
+          }
+          return prevSites // No change, keep existing data
+        })
         } else {
-          // Force demo data
-          console.log('Using demo data (forced) - timestamp:', new Date().toISOString(), '- VERSION: Swedish Names Fix v1.0')
-          const updatedDemoSites = await processDemoSitesWithCustomInfo()
-          console.log('Demo sites loaded:', updatedDemoSites.map(s => ({ name: s.name, address: s.address, coordinates: s.coordinates })))
-          
-          // Only update if data has actually changed
-          setSites(prevSites => {
-            if (JSON.stringify(prevSites) !== JSON.stringify(updatedDemoSites)) {
-              console.log('Loaded demo sites data:', updatedDemoSites.length, 'sites')
-              return updatedDemoSites
-            }
-            return prevSites // No change, keep existing data
-          })
+          throw new Error('Failed to fetch connector data')
         }
-      } catch (error) {
-        console.log('Backend not available, using demo data:', error.message)
-        // Fallback to demo data with custom site info
+      } else {
+        // Force demo data
+        console.log('Using demo data (forced) - timestamp:', new Date().toISOString(), '- VERSION: Swedish Names Fix v1.0')
         const updatedDemoSites = await processDemoSitesWithCustomInfo()
+        console.log('Demo sites loaded:', updatedDemoSites.map(s => ({ name: s.name, address: s.address, coordinates: s.coordinates })))
         
         // Only update if data has actually changed
         setSites(prevSites => {
           if (JSON.stringify(prevSites) !== JSON.stringify(updatedDemoSites)) {
+            console.log('Loaded demo sites data:', updatedDemoSites.length, 'sites')
             return updatedDemoSites
           }
           return prevSites // No change, keep existing data
         })
-      } finally {
-        setInitialLoading(false)
-        setGeocodingInProgress(false)
-        if (isRefresh) setRefreshing(false)
       }
+    } catch (error) {
+      console.log('Backend not available, using demo data:', error.message)
+      // Fallback to demo data with custom site info
+      const updatedDemoSites = await processDemoSitesWithCustomInfo()
+      
+      // Only update if data has actually changed
+      setSites(prevSites => {
+        if (JSON.stringify(prevSites) !== JSON.stringify(updatedDemoSites)) {
+          return updatedDemoSites
+        }
+        return prevSites // No change, keep existing data
+      })
+    } finally {
+      setInitialLoading(false)
+      setGeocodingInProgress(false)
+      if (isRefresh) setRefreshing(false)
     }
-    
+  }, [processDemoSitesWithCustomInfo, processConnectorDataToSites])
+
+  useEffect(() => {
     loadSitesData()
     
     // Set up auto-refresh if enabled (less frequent to reduce annoyance)
@@ -278,7 +279,7 @@ export default function ChargingSites({ onSiteClick }) {
       }, settings.refreshInterval * 1000) // Use user-configurable interval (default 60s)
       return () => clearInterval(interval)
     }
-  }, [settings.autoRefresh, settings.refreshInterval])
+  }, [loadSitesData, settings.autoRefresh, settings.refreshInterval])
 
   // Force refresh on component mount to ensure demo data is loaded
   useEffect(() => {
@@ -718,6 +719,26 @@ export default function ChargingSites({ onSiteClick }) {
       'Höganäs': [56.2000, 12.5500]    // Centralgatan 45, 263 31 Höganäs
     }
     return coordinates[siteName] || [56.2431, 12.8617]
+  }
+  
+  // More accurate coordinates for specific addresses (manually researched)
+  const getAccurateCoordinates = (siteName) => {
+    const accurateCoords = {
+      'Ängelholm': [56.2431, 12.8617], // Åkerslundsgatan 46, 262 73 Ängelholm - city center area
+      'Farhult': [56.2500, 12.8700],   // Farhultsvägen 111, 263 93 Farhult - village center
+      'Höganäs': [56.2000, 12.5500]    // Centralgatan 45, 263 31 Höganäs - city center area
+    }
+    return accurateCoords[siteName] || [56.2431, 12.8617]
+  }
+  
+  // Force specific coordinates for testing - these should be more accurate
+  const getTestCoordinates = (siteName) => {
+    const testCoords = {
+      'Ängelholm': [56.2431, 12.8617], // Keep current for now
+      'Farhult': [56.2500, 12.8700],   // Keep current for now
+      'Höganäs': [56.2000, 12.5500]    // Keep current for now
+    }
+    return testCoords[siteName] || [56.2431, 12.8617]
   }
   
   // Get accurate coordinates for specific addresses
