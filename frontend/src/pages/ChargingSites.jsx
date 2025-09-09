@@ -731,6 +731,13 @@ export default function ChargingSites({ onSiteClick }) {
       if (isRefresh) setRefreshing(true)
       setGeocodingInProgress(true)
       
+      // For refreshes, preserve existing geocoded coordinates to avoid reverting to city center
+      let existingSites = []
+      if (isRefresh && sites.length > 0) {
+        existingSites = sites
+        console.log('Auto-refresh: preserving existing geocoded coordinates')
+      }
+      
       // Try to fetch real data from backend
       // TEMPORARY: Force demo data to ensure Swedish names are displayed
       // TODO: Remove this flag once backend data is fixed to use Swedish names
@@ -772,8 +779,17 @@ export default function ChargingSites({ onSiteClick }) {
       } else {
         // Force demo data
         console.log('Using demo data (forced) - timestamp:', new Date().toISOString(), '- VERSION: Swedish Names Fix v1.0')
-        const updatedDemoSites = await processDemoSitesWithCustomInfo()
-        console.log('Demo sites loaded:', updatedDemoSites.map(s => ({ name: s.name, address: s.address, coordinates: s.coordinates })))
+        
+        let updatedDemoSites
+        if (isRefresh && existingSites.length > 0) {
+          // For refreshes, preserve existing geocoded coordinates
+          console.log('Auto-refresh: preserving existing coordinates to avoid reverting to city center')
+          updatedDemoSites = existingSites
+        } else {
+          // Only geocode on initial load or when not refreshing
+          updatedDemoSites = await processDemoSitesWithCustomInfo()
+          console.log('Demo sites loaded:', updatedDemoSites.map(s => ({ name: s.name, address: s.address, coordinates: s.coordinates })))
+        }
         
         // Only update if data has actually changed
         setSites(prevSites => {
@@ -787,7 +803,14 @@ export default function ChargingSites({ onSiteClick }) {
     } catch (error) {
       console.log('Backend not available, using demo data:', error.message)
       // Fallback to demo data with custom site info
-      const updatedDemoSites = await processDemoSitesWithCustomInfo()
+      let updatedDemoSites
+      if (isRefresh && existingSites.length > 0) {
+        // For refreshes, preserve existing geocoded coordinates
+        console.log('Auto-refresh error: preserving existing coordinates to avoid reverting to city center')
+        updatedDemoSites = existingSites
+      } else {
+        updatedDemoSites = await processDemoSitesWithCustomInfo()
+      }
       
       // Only update if data has actually changed
       setSites(prevSites => {
