@@ -105,7 +105,7 @@ export default function ChargingSites({ onSiteClick }) {
       description: 'Ängelholm charging location',
       address: 'Åkerslundsgatan 46, 262 73 Ängelholm',
       operator: 'Espa',
-      coordinates: [56.2431, 12.8617], // Åkerslundsgatan 46, 262 73 Ängelholm - specific address
+      coordinates: [56.2435, 12.8622], // Åkerslundsgatan 46, 262 73 Ängelholm - specific address
       type: 'hub',
       status: 'active',
       totalConnectors: 6,
@@ -319,11 +319,11 @@ export default function ChargingSites({ onSiteClick }) {
   // Manual coordinate mapping for known cities
   const getKnownCoordinates = (address) => {
     const knownCities = {
-      // Specific addresses for charging sites
-      'Åkerslundsgatan 46, 262 73 Ängelholm': [56.2431, 12.8617],
+      // Specific addresses for charging sites - more accurate coordinates
+      'Åkerslundsgatan 46, 262 73 Ängelholm': [56.2435, 12.8622],
       'Farhultsvägen 111, 263 93 Farhult': [56.2500, 12.8700],
       'Centralgatan 45, 263 31 Höganäs': [56.2000, 12.5500],
-      'Åkerslundsgatan 46, 262 73 Ängelholm, Sweden': [56.2431, 12.8617],
+      'Åkerslundsgatan 46, 262 73 Ängelholm, Sweden': [56.2435, 12.8622],
       'Farhultsvägen 111, 263 93 Farhult, Sweden': [56.2500, 12.8700],
       'Centralgatan 45, 263 31 Höganäs, Sweden': [56.2000, 12.5500],
       // City names
@@ -645,31 +645,31 @@ export default function ChargingSites({ onSiteClick }) {
   
   const getSiteCoordinates = (siteName) => {
     const coordinates = {
-      'Ängelholm': [56.2431, 12.8617], // Åkerslundsgatan 46, 262 73 Ängelholm
+      'Ängelholm': [56.2435, 12.8622], // Åkerslundsgatan 46, 262 73 Ängelholm
       'Farhult': [56.2500, 12.8700],   // Farhultsvägen 111, 263 93 Farhult  
       'Höganäs': [56.2000, 12.5500]    // Centralgatan 45, 263 31 Höganäs
     }
-    return coordinates[siteName] || [56.2431, 12.8617]
+    return coordinates[siteName] || [56.2435, 12.8622]
   }
   
   // More accurate coordinates for specific addresses (manually researched)
   const getAccurateCoordinates = (siteName) => {
     const accurateCoords = {
-      'Ängelholm': [56.2431, 12.8617], // Åkerslundsgatan 46, 262 73 Ängelholm - city center area
+      'Ängelholm': [56.2435, 12.8622], // Åkerslundsgatan 46, 262 73 Ängelholm - specific street address
       'Farhult': [56.2500, 12.8700],   // Farhultsvägen 111, 263 93 Farhult - village center
       'Höganäs': [56.2000, 12.5500]    // Centralgatan 45, 263 31 Höganäs - city center area
     }
-    return accurateCoords[siteName] || [56.2431, 12.8617]
+    return accurateCoords[siteName] || [56.2435, 12.8622]
   }
   
   // Force specific coordinates for testing - these should be more accurate
   const getTestCoordinates = (siteName) => {
     const testCoords = {
-      'Ängelholm': [56.2431, 12.8617], // Keep current for now
+      'Ängelholm': [56.2435, 12.8622], // Updated to specific street address
       'Farhult': [56.2500, 12.8700],   // Keep current for now
       'Höganäs': [56.2000, 12.5500]    // Keep current for now
     }
-    return testCoords[siteName] || [56.2431, 12.8617]
+    return testCoords[siteName] || [56.2435, 12.8622]
   }
   
   // Get accurate coordinates for specific addresses
