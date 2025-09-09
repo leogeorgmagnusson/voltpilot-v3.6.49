@@ -188,83 +188,6 @@ export default function ChargingSites({ onSiteClick }) {
     }
   ]
 
-  // Define loadSitesData function outside useEffect so it can be called from multiple places
-  const loadSitesData = useCallback(async (isRefresh = false) => {
-    try {
-      if (isRefresh) setRefreshing(true)
-      setGeocodingInProgress(true)
-      
-      // Try to fetch real data from backend
-      // TEMPORARY: Force demo data to ensure Swedish names are displayed
-      // TODO: Remove this flag once backend data is fixed to use Swedish names
-      const forceDemoData = true
-      
-      // Skip backend entirely for now - force demo data with Swedish names
-      if (false) {
-        const response = await fetch(getApiUrl('/api/connectors'))
-        if (response.ok) {
-        const data = await response.json()
-        const realSites = await processConnectorDataToSites(data.connectors)
-        
-        // Force Swedish names regardless of backend data
-        const sitesWithSwedishNames = realSites.map(site => {
-          const swedishNameMap = {
-            'Downtown Mall': 'Ängelholm',
-            'Business District': 'Farhult', 
-            'Highway Rest Stop': 'Höganäs'
-          }
-          const swedishName = swedishNameMap[site.name] || site.name
-          return {
-            ...site,
-            name: swedishName,
-            description: `${swedishName} charging location`
-          }
-        })
-        
-        // Only update if data has actually changed to prevent unnecessary re-renders
-        setSites(prevSites => {
-          if (JSON.stringify(prevSites) !== JSON.stringify(sitesWithSwedishNames)) {
-            console.log('Loaded real charging sites data with Swedish names:', sitesWithSwedishNames.length, 'sites')
-            return sitesWithSwedishNames
-          }
-          return prevSites // No change, keep existing data
-        })
-        } else {
-          throw new Error('Failed to fetch connector data')
-        }
-      } else {
-        // Force demo data
-        console.log('Using demo data (forced) - timestamp:', new Date().toISOString(), '- VERSION: Swedish Names Fix v1.0')
-        const updatedDemoSites = await processDemoSitesWithCustomInfo()
-        console.log('Demo sites loaded:', updatedDemoSites.map(s => ({ name: s.name, address: s.address, coordinates: s.coordinates })))
-        
-        // Only update if data has actually changed
-        setSites(prevSites => {
-          if (JSON.stringify(prevSites) !== JSON.stringify(updatedDemoSites)) {
-            console.log('Loaded demo sites data:', updatedDemoSites.length, 'sites')
-            return updatedDemoSites
-          }
-          return prevSites // No change, keep existing data
-        })
-      }
-    } catch (error) {
-      console.log('Backend not available, using demo data:', error.message)
-      // Fallback to demo data with custom site info
-      const updatedDemoSites = await processDemoSitesWithCustomInfo()
-      
-      // Only update if data has actually changed
-      setSites(prevSites => {
-        if (JSON.stringify(prevSites) !== JSON.stringify(updatedDemoSites)) {
-          return updatedDemoSites
-        }
-        return prevSites // No change, keep existing data
-      })
-    } finally {
-      setInitialLoading(false)
-      setGeocodingInProgress(false)
-      if (isRefresh) setRefreshing(false)
-    }
-  }, []) // Remove dependencies to avoid circular dependency
 
   useEffect(() => {
     loadSitesData()
@@ -793,6 +716,84 @@ export default function ChargingSites({ onSiteClick }) {
     }
     return contacts[siteName] || { phone: '+46 431 00 00 00', email: 'info@wattr.se' }
   }
+
+  // Define loadSitesData function after all helper functions are defined
+  const loadSitesData = useCallback(async (isRefresh = false) => {
+    try {
+      if (isRefresh) setRefreshing(true)
+      setGeocodingInProgress(true)
+      
+      // Try to fetch real data from backend
+      // TEMPORARY: Force demo data to ensure Swedish names are displayed
+      // TODO: Remove this flag once backend data is fixed to use Swedish names
+      const forceDemoData = true
+      
+      // Skip backend entirely for now - force demo data with Swedish names
+      if (false) {
+        const response = await fetch(getApiUrl('/api/connectors'))
+        if (response.ok) {
+        const data = await response.json()
+        const realSites = await processConnectorDataToSites(data.connectors)
+        
+        // Force Swedish names regardless of backend data
+        const sitesWithSwedishNames = realSites.map(site => {
+          const swedishNameMap = {
+            'Downtown Mall': 'Ängelholm',
+            'Business District': 'Farhult', 
+            'Highway Rest Stop': 'Höganäs'
+          }
+          const swedishName = swedishNameMap[site.name] || site.name
+          return {
+            ...site,
+            name: swedishName,
+            description: `${swedishName} charging location`
+          }
+        })
+        
+        // Only update if data has actually changed to prevent unnecessary re-renders
+        setSites(prevSites => {
+          if (JSON.stringify(prevSites) !== JSON.stringify(sitesWithSwedishNames)) {
+            console.log('Loaded real charging sites data with Swedish names:', sitesWithSwedishNames.length, 'sites')
+            return sitesWithSwedishNames
+          }
+          return prevSites // No change, keep existing data
+        })
+        } else {
+          throw new Error('Failed to fetch connector data')
+        }
+      } else {
+        // Force demo data
+        console.log('Using demo data (forced) - timestamp:', new Date().toISOString(), '- VERSION: Swedish Names Fix v1.0')
+        const updatedDemoSites = await processDemoSitesWithCustomInfo()
+        console.log('Demo sites loaded:', updatedDemoSites.map(s => ({ name: s.name, address: s.address, coordinates: s.coordinates })))
+        
+        // Only update if data has actually changed
+        setSites(prevSites => {
+          if (JSON.stringify(prevSites) !== JSON.stringify(updatedDemoSites)) {
+            console.log('Loaded demo sites data:', updatedDemoSites.length, 'sites')
+            return updatedDemoSites
+          }
+          return prevSites // No change, keep existing data
+        })
+      }
+    } catch (error) {
+      console.log('Backend not available, using demo data:', error.message)
+      // Fallback to demo data with custom site info
+      const updatedDemoSites = await processDemoSitesWithCustomInfo()
+      
+      // Only update if data has actually changed
+      setSites(prevSites => {
+        if (JSON.stringify(prevSites) !== JSON.stringify(updatedDemoSites)) {
+          return updatedDemoSites
+        }
+        return prevSites // No change, keep existing data
+      })
+    } finally {
+      setInitialLoading(false)
+      setGeocodingInProgress(false)
+      if (isRefresh) setRefreshing(false)
+    }
+  }, []) // No dependencies to avoid circular dependency
 
   // Memoized filtered sites calculation
   const filteredSites = useMemo(() => {
