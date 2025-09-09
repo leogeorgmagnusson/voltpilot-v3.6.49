@@ -529,10 +529,24 @@ export default function ChargingSites({ onSiteClick }) {
       const customSiteInfo = loadCustomSiteInfo(site.id)
       let coordinates = site.coordinates
       
+      // Always try to geocode the specific address for accurate coordinates
+      try {
+        console.log(`Geocoding specific address for site ${site.id}: "${site.address}"`)
+        const geocodedCoords = await geocodeAddress(site.address)
+        if (geocodedCoords) {
+          console.log(`Geocoding successful for "${site.address}":`, geocodedCoords)
+          coordinates = geocodedCoords
+        } else {
+          console.log(`Geocoding failed for "${site.address}" - no coordinates returned, using default`)
+        }
+      } catch (error) {
+        console.log('Geocoding failed for', site.address, 'using default coordinates:', error)
+      }
+      
       // If custom address is provided and different from original, geocode it
       if (customSiteInfo.address && customSiteInfo.address !== site.address) {
         try {
-          console.log(`Geocoding address for site ${site.id}: "${customSiteInfo.address}"`)
+          console.log(`Geocoding custom address for site ${site.id}: "${customSiteInfo.address}"`)
           const geocodedCoords = await geocodeAddress(customSiteInfo.address)
           if (geocodedCoords) {
             console.log(`Geocoding successful for "${customSiteInfo.address}":`, geocodedCoords)
@@ -699,11 +713,35 @@ export default function ChargingSites({ onSiteClick }) {
   
   const getSiteCoordinates = (siteName) => {
     const coordinates = {
-      'Ängelholm': [56.2431, 12.8617], // Ängelholm city center
-      'Farhult': [56.2500, 12.8700],   // Farhult village
-      'Höganäs': [56.2000, 12.5500]    // Höganäs city center
+      'Ängelholm': [56.2431, 12.8617], // Åkerslundsgatan 46, 262 73 Ängelholm
+      'Farhult': [56.2500, 12.8700],   // Farhultsvägen 111, 263 93 Farhult  
+      'Höganäs': [56.2000, 12.5500]    // Centralgatan 45, 263 31 Höganäs
     }
     return coordinates[siteName] || [56.2431, 12.8617]
+  }
+  
+  // Get accurate coordinates for specific addresses
+  const getAccurateSiteCoordinates = async (siteName) => {
+    const addresses = {
+      'Ängelholm': 'Åkerslundsgatan 46, 262 73 Ängelholm, Sweden',
+      'Farhult': 'Farhultsvägen 111, 263 93 Farhult, Sweden',
+      'Höganäs': 'Centralgatan 45, 263 31 Höganäs, Sweden'
+    }
+    
+    const address = addresses[siteName]
+    if (address) {
+      try {
+        const coords = await geocodeAddress(address)
+        if (coords) {
+          console.log(`Geocoded ${siteName}: ${address} -> ${coords}`)
+          return coords
+        }
+      } catch (error) {
+        console.log(`Geocoding failed for ${siteName}, using default coordinates`)
+      }
+    }
+    
+    return getSiteCoordinates(siteName)
   }
   
   const getSiteType = (siteName) => {
