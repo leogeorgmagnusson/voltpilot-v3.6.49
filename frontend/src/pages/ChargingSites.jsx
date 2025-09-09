@@ -189,20 +189,6 @@ export default function ChargingSites({ onSiteClick }) {
   ]
 
 
-  useEffect(() => {
-    loadSitesData()
-    
-    // Set up auto-refresh if enabled (less frequent to reduce annoyance)
-    if (settings.autoRefresh) {
-      const interval = setInterval(() => {
-        // Only refresh if page is visible and user is active
-        if (document.visibilityState === 'visible') {
-          loadSitesData(true)
-        }
-      }, settings.refreshInterval * 1000) // Use user-configurable interval (default 60s)
-      return () => clearInterval(interval)
-    }
-  }, [loadSitesData, settings.autoRefresh, settings.refreshInterval])
 
   // Force refresh on component mount to ensure demo data is loaded
   useEffect(() => {
@@ -794,6 +780,22 @@ export default function ChargingSites({ onSiteClick }) {
       if (isRefresh) setRefreshing(false)
     }
   }, []) // No dependencies to avoid circular dependency
+
+  // useEffect to call loadSitesData after it's defined
+  useEffect(() => {
+    loadSitesData()
+    
+    // Set up auto-refresh if enabled (less frequent to reduce annoyance)
+    if (settings.autoRefresh) {
+      const interval = setInterval(() => {
+        // Only refresh if page is visible and user is active
+        if (document.visibilityState === 'visible') {
+          loadSitesData(true)
+        }
+      }, settings.refreshInterval * 1000) // Use user-configurable interval (default 60s)
+      return () => clearInterval(interval)
+    }
+  }, [loadSitesData, settings.autoRefresh, settings.refreshInterval])
 
   // Memoized filtered sites calculation
   const filteredSites = useMemo(() => {
