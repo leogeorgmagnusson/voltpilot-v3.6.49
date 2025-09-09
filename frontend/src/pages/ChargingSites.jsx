@@ -264,7 +264,7 @@ export default function ChargingSites({ onSiteClick }) {
       setGeocodingInProgress(false)
       if (isRefresh) setRefreshing(false)
     }
-  }, [processDemoSitesWithCustomInfo, processConnectorDataToSites])
+  }, []) // Remove dependencies to avoid circular dependency
 
   useEffect(() => {
     loadSitesData()
