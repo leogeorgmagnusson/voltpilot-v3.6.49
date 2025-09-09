@@ -931,9 +931,9 @@ export default function Simulator() {
         </div>
         <div className="p-6 space-y-8">
           {[
-            { name: 'Downtown Mall', description: 'Urban shopping center location', connectors: [1, 2, 3, 4, 5, 6] },
-            { name: 'Business District', description: 'Corporate office area', connectors: [7, 8, 9, 10, 11, 12] },
-            { name: 'Highway Rest Stop', description: 'Interstate highway service area', connectors: [13, 14, 15, 16, 17, 18] }
+            { name: 'Ängelholm', description: 'Ängelholm charging location', connectors: [1, 2, 3, 4, 5, 6] },
+            { name: 'Farhult', description: 'Farhult charging location', connectors: [7, 8, 9, 10, 11, 12] },
+            { name: 'Höganäs', description: 'Höganäs charging location', connectors: [13, 14, 15, 16, 17, 18] }
           ].map((site) => {
             const siteConnectors = simulatorState.connectors?.filter(c => site.connectors.includes(c.id)) || []
             const availableCount = siteConnectors.filter(c => c.status === 'Available').length

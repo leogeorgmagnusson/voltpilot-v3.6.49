@@ -693,9 +693,9 @@ export default function ChargeVision({ siteId, onBack }) {
   const getSiteConnectorIds = (siteId) => {
     // Map site IDs to connector ID ranges
     const siteConnectorRanges = {
-      1: [1, 2, 3, 4, 5, 6], // Downtown Mall (Espa Charging Hub)
-      2: [7, 8, 9, 10, 11, 12], // Business District (Satellite Charger)
-      3: [13, 14, 15, 16, 17, 18] // Highway Rest Stop (Fast Charging Hub)
+      1: [1, 2, 3, 4, 5, 6], // Ängelholm (Espa Charging Hub)
+      2: [7, 8, 9, 10, 11, 12], // Farhult (Satellite Charger)
+      3: [13, 14, 15, 16, 17, 18] // Höganäs (Fast Charging Hub)
     }
     return siteConnectorRanges[siteId] || []
   }

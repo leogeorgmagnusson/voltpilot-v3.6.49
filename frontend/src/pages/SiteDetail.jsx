@@ -55,7 +55,7 @@ export default function SiteDetail() {
       description: 'Farhult charging location',
       address: 'Farhultsvägen 111, 263 93 Farhult',
       operator: 'WATTR',
-      coordinates: [56.2431, 12.8617],
+      coordinates: [56.2500, 12.8700],
       type: 'satellite',
       status: 'active',
       totalConnectors: 6,
