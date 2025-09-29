@@ -2,35 +2,21 @@ import express from 'express'
 import cors from 'cors'
 import { createServer } from 'http'
 import { Server } from 'socket.io'
+import { WebSocketServer } from 'ws'
+import { OCPPConnectionManager } from './ocpp/OCPPConnectionManager.js'
+import { OCPPSecurityManager } from './ocpp/OCPPSecurityManager.js'
+import DatabaseManager from './database/DatabaseManager.js'
+import AuthMiddleware from './middleware/auth.js'
 import helmet from 'helmet'
 import compression from 'compression'
 import morgan from 'morgan'
 import winston from 'winston'
-import LoadBalancer from './services/LoadBalancer.js'
-import SmartPricingEngine from './services/SmartPricingEngine.js'
-import GridIntegration from './services/GridIntegration.js'
+// LoadBalancer now imported via CommonJS require below
+// SmartPricingEngine now imported via CommonJS require below
+// GridIntegration now imported via CommonJS require below
 
-// Configure logging
-const logger = winston.createLogger({
-  level: process.env.NODE_ENV === 'production' ? 'info' : 'debug',
-  format: winston.format.combine(
-    winston.format.timestamp(),
-    winston.format.errors({ stack: true }),
-    winston.format.json()
-  ),
-  defaultMeta: { service: 'wattr-backend' },
-  transports: [
-    new winston.transports.File({ filename: 'logs/error.log', level: 'error' }),
-    new winston.transports.File({ filename: 'logs/combined.log' }),
-  ],
-})
-
-// Add console transport for development
-if (process.env.NODE_ENV !== 'production') {
-  logger.add(new winston.transports.Console({
-    format: winston.format.simple()
-  }))
-}
+// Import logger utility
+import logger from './utils/logger.js'
 
 const app = express()
 
@@ -60,10 +46,387 @@ app.use((req, res, next) => {
 const server = createServer(app)
 const io = new Server(server, {
   cors: {
-    origin: true, // Allow all origins for Socket.IO (will be restricted by Express CORS)
-    methods: ["GET", "POST", "PUT", "DELETE"]
-  }
+    origin: ["http://localhost:5173", "http://localhost:5174", "http://localhost:3000"],
+    methods: ["GET", "POST", "PUT", "DELETE"],
+    credentials: true
+  },
+  transports: ['websocket', 'polling'],
+  allowEIO3: true
 })
+
+// Enhanced OCPP WebSocket Server based on CitrineOS architecture
+const ocppWss = new WebSocketServer({ 
+  server: server,  // Use the same HTTP server as the main app
+  perMessageDeflate: false
+})
+
+// Enhanced OCPP Connection Manager
+const ocppManager = new OCPPConnectionManager()
+
+// Database Manager
+const dbManager = new DatabaseManager({
+  host: process.env.DB_HOST || 'localhost',
+  port: process.env.DB_PORT || 5432,
+  database: process.env.DB_NAME || 'voltpilot',
+  user: process.env.DB_USER || 'postgres',
+  password: process.env.DB_PASSWORD || 'password'
+})
+
+// Handle OCPP connections with enhanced CitrineOS-based architecture
+ocppWss.on('connection', (ws, req) => {
+  // Extract charger ID from URL path like /ocpp/CP001
+  const url = new URL(req.url, `http://${req.headers.host}`)
+  const pathParts = url.pathname.split('/')
+  const chargerId = pathParts[pathParts.length - 1] || 'unknown'
+  
+  // Only accept connections to /ocpp/CPXXX paths
+  if (!url.pathname.startsWith('/ocpp/') || chargerId === 'unknown') {
+    logger.warn(`❌ Rejected OCPP connection: ${req.url}`)
+    ws.close(1008, 'Invalid OCPP endpoint')
+    return
+  }
+  
+  // Extract authentication header
+  const authHeader = req.headers.authorization
+  
+  logger.info(`🔌 OCPP WebSocket connected: ${chargerId} (URL: ${req.url})`)
+  
+  // Add connection to enhanced manager with security validation
+  const connection = ocppManager.addConnection(chargerId, ws, authHeader)
+  
+  // Check if connection was rejected due to authentication failure
+  if (!connection) {
+    logger.warn(`❌ OCPP connection rejected for ${chargerId} due to authentication failure`)
+    return
+  }
+  
+  // Update connection count
+  ocppSystemState.connections = ocppManager.connections.size
+  
+  // Set up event listeners for enhanced functionality
+  logger.info(`🔍 Setting up event listeners for ${chargerId}`)
+  
+  connection.on('bootNotification', async (conn, payload) => {
+    logger.info(`📱 Boot notification from ${chargerId}:`, payload)
+    
+    // Update database with charger info
+    try {
+      await dbManager.createCharger({
+        id: chargerId,
+        vendor: payload.chargingStation?.vendorName || payload.chargePointVendor || 'Unknown',
+        model: payload.chargingStation?.model || payload.chargePointModel || 'Unknown',
+        serialNumber: payload.chargePointSerialNumber || `${chargerId}-SERIAL`,
+        firmwareVersion: payload.firmwareVersion || '1.0.0',
+        status: 'Available'
+      })
+      
+      // Log OCPP message
+      await dbManager.logOCPPMessage({
+        chargerId,
+        messageType: 2, // CALL
+        messageId: 'boot-notification',
+        action: 'BootNotification',
+        payload,
+        direction: 'incoming',
+        status: 'Success'
+      })
+      
+      // Charger registered in database
+    } catch (error) {
+      logger.error(`❌ Database error for boot notification:`, error)
+    }
+    
+    // Charger info updated in database
+  })
+  
+  connection.on('statusNotification', async (conn, payload) => {
+    logger.info(`📊 Status notification from ${chargerId}:`, payload)
+    
+    // Update database with new status
+    try {
+      await dbManager.query(
+        'UPDATE chargers SET status = $1, error_code = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3',
+        [payload.status || payload.connectorStatus, payload.errorCode || 'NoError', chargerId]
+      )
+    } catch (error) {
+      logger.error(`❌ Database error for status notification:`, error)
+    }
+    
+    // Status updated in database
+  })
+  
+  connection.on('startTransaction', async (conn, payload, transactionId) => {
+    logger.info(`🚗 Transaction started on ${chargerId}:`, { ...payload, transactionId })
+    logger.info(`🔍 startTransaction handler called for ${chargerId}`)
+    
+    // Create session in database
+    try {
+      logger.info(`🔍 Attempting to create session in database: ${transactionId}`)
+      await dbManager.query(
+        'INSERT INTO transactions (transaction_id, charger_id, connector_id, id_tag, start_time, meter_start, status) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [transactionId, chargerId, payload.connectorId, payload.idTag, new Date().toISOString(), payload.meterStart || 0, 'Active']
+      )
+      logger.info(`✅ Session created in database: ${transactionId}`)
+      
+      // Update active sessions count
+      ocppSystemState.activeSessions++
+    } catch (error) {
+      logger.error(`❌ Database error for startTransaction:`, error)
+    }
+    
+    // Transaction data stored in database
+  })
+  
+  connection.on('stopTransaction', async (conn, payload) => {
+    logger.info(`🛑 Transaction stopped on ${chargerId}:`, payload)
+    
+    // Update session in database
+    try {
+      await dbManager.query(
+        'UPDATE transactions SET end_time = $1, meter_stop = $2, status = $3, reason = $4 WHERE transaction_id = $5',
+        [new Date().toISOString(), payload.meterStop || 0, 'Completed', payload.reason || 'EVDisconnected', payload.transactionId]
+      )
+      logger.info(`✅ Session updated in database: ${payload.transactionId}`)
+      
+      // Update active sessions count
+      ocppSystemState.activeSessions = Math.max(0, ocppSystemState.activeSessions - 1)
+    } catch (error) {
+      logger.error(`❌ Database error for stopTransaction:`, error)
+    }
+    
+    // Transaction completed in database
+  })
+  
+  connection.on('transactionEvent', async (conn, payload) => {
+    logger.info(`🔄 Transaction event on ${chargerId}:`, payload)
+    
+    const { eventType, transactionInfo, idToken, evse } = payload
+    
+    if (eventType === 'Started') {
+      // Create session in database
+      try {
+        logger.info(`🔍 Creating session for TransactionEvent: ${transactionInfo.transactionId}`)
+        await dbManager.query(
+          'INSERT INTO transactions (transaction_id, charger_id, connector_id, id_tag, start_time, meter_start, status) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+          [transactionInfo.transactionId, chargerId, evse.connectorId, idToken.idToken, new Date().toISOString(), 0, 'Active']
+        )
+        logger.info(`✅ Session created in database: ${transactionInfo.transactionId}`)
+        
+        // Update active sessions count
+        ocppSystemState.activeSessions++
+      } catch (error) {
+        logger.error(`❌ Database error for TransactionEvent Started:`, error)
+      }
+    } else if (eventType === 'Ended') {
+      // Update session in database
+      try {
+        await dbManager.query(
+          'UPDATE transactions SET end_time = $1, meter_stop = $2, status = $3, reason = $4 WHERE transaction_id = $5',
+          [new Date().toISOString(), 0, 'Completed', transactionInfo.stoppedReason || 'EVDisconnected', transactionInfo.transactionId]
+        )
+        logger.info(`✅ Session updated in database: ${transactionInfo.transactionId}`)
+        
+        // Update active sessions count
+        ocppSystemState.activeSessions = Math.max(0, ocppSystemState.activeSessions - 1)
+      } catch (error) {
+        logger.error(`❌ Database error for TransactionEvent Ended:`, error)
+      }
+    }
+  })
+  
+  
+  connection.on('meterValues', async (conn, payload) => {
+    logger.info(`📊 Meter values from ${chargerId}:`, payload)
+    
+    // Update database with meter values
+    try {
+      const latestMeterValue = payload.meterValue[payload.meterValue.length - 1]
+      if (latestMeterValue && latestMeterValue.sampledValue.length > 0) {
+        const energyValue = latestMeterValue.sampledValue.find(sv => 
+          sv.measurand === 'Energy.Active.Import.Register' || sv.measurand === 'Energy.Active.Import.Interval'
+        )
+        const powerValue = latestMeterValue.sampledValue.find(sv => 
+          sv.measurand === 'Power.Active.Import' || sv.measurand === 'Power.Active.Import.Instant'
+        )
+        
+        if (energyValue || powerValue) {
+          const currentEnergy = energyValue ? parseFloat(energyValue.value) : null
+          const currentPower = powerValue ? parseFloat(powerValue.value) : null
+          
+          // Update the most recent active transaction for this charger
+          await dbManager.query(`
+            UPDATE transactions 
+            SET current_meter_value = COALESCE($1, current_meter_value),
+                power = COALESCE($2, power),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = (
+              SELECT id FROM transactions 
+              WHERE charger_id = $3 AND status = 'Active'
+              ORDER BY start_time DESC
+              LIMIT 1
+            )
+          `, [currentEnergy, currentPower, chargerId])
+          
+          logger.info(`✅ Updated meter values in database for ${chargerId}: energy=${currentEnergy}, power=${currentPower}`)
+        }
+      }
+    } catch (error) {
+      logger.error(`❌ Database error for meterValues:`, error)
+    }
+  })
+})
+
+// Common OCPP connection handler
+function handleOCPPConnection(ws, chargerId) {
+  ws.on('message', async (data) => {
+    try {
+      const message = JSON.parse(data.toString())
+      logger.info(`📥 OCPP message from ${chargerId}:`, message)
+      
+      // Handle OCPP messages here
+      await handleOCPPMessage(chargerId, message, ws)
+    } catch (error) {
+      logger.error(`❌ Error parsing OCPP message from ${chargerId}:`, error)
+    }
+  })
+  
+  ws.on('close', () => {
+    logger.info(`🔌 OCPP WebSocket disconnected: ${chargerId}`)
+    ocppManager.removeConnection(chargerId)
+    
+    // Update connection count
+    ocppSystemState.connections = ocppManager.connections.size
+    
+    // Clean up active sessions for this charger when connection is lost
+    dbManager.query(
+      'UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE charger_id = $3 AND status = $4 AND end_time IS NULL',
+      ['Completed', 'ConnectionLost', chargerId, 'Active']
+    ).then(result => {
+      if (result.rowCount > 0) {
+        logger.info(`🧹 Cleaned up ${result.rowCount} active sessions for disconnected charger ${chargerId}`)
+        ocppSystemState.activeSessions = Math.max(0, ocppSystemState.activeSessions - result.rowCount)
+      }
+    }).catch(error => {
+      logger.error(`❌ Error cleaning up sessions for ${chargerId}:`, error)
+    })
+  })
+  
+  ws.on('error', (error) => {
+    logger.error(`❌ OCPP WebSocket error for ${chargerId}:`, error)
+  })
+}
+
+// OCPP Message Handler
+async function handleOCPPMessage(chargerId, message, ws) {
+  const [messageType, messageId, action, payload] = message
+  
+  switch (messageType) {
+    case 2: // CALL
+      await handleOCPPCall(chargerId, messageId, action, payload, ws)
+      break
+    case 3: // CALL_RESULT
+      logger.info(`📤 OCPP Call Result from ${chargerId}:`, payload)
+      break
+    case 4: // CALL_ERROR
+      logger.error(`❌ OCPP Call Error from ${chargerId}:`, payload)
+      break
+  }
+}
+
+// Handle OCPP Calls
+async function handleOCPPCall(chargerId, messageId, action, payload, ws) {
+  logger.info(`📞 OCPP Call from ${chargerId}: ${action}`)
+  
+  switch (action) {
+    case 'BootNotification':
+      sendOCPPResponse(ws, messageId, {
+        currentTime: new Date().toISOString(),
+        interval: 300,
+        status: 'Accepted'
+      })
+      break
+      
+    case 'StatusNotification':
+      logger.info(`📊 Status update from ${chargerId}:`, payload)
+      
+      // Update database with new status
+      try {
+        await dbManager.query(
+          'UPDATE chargers SET status = $1, error_code = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3',
+          [payload.status || payload.connectorStatus, payload.errorCode || 'NoError', chargerId]
+        )
+        logger.info(`✅ Updated charger status in database for ${chargerId}: ${payload.status || payload.connectorStatus}`)
+      } catch (error) {
+        logger.error(`❌ Database error for status notification:`, error)
+      }
+      
+      sendOCPPResponse(ws, messageId, {})
+      break
+      
+    case 'Heartbeat':
+      sendOCPPResponse(ws, messageId, {
+        currentTime: new Date().toISOString()
+      })
+      break
+      
+    case 'MeterValues':
+      logger.info(`⚡ Meter values from ${chargerId}:`, payload)
+      sendOCPPResponse(ws, messageId, {})
+      break
+      
+    case 'StartTransaction':
+      logger.info(`🚗 Transaction started on ${chargerId}:`, payload)
+      sendOCPPResponse(ws, messageId, {
+        transactionId: Date.now(),
+        idTagInfo: { status: 'Accepted' }
+      })
+      break
+      
+    case 'StopTransaction':
+      logger.info(`🛑 Transaction stopped on ${chargerId}:`, payload)
+      sendOCPPResponse(ws, messageId, {
+        idTagInfo: { status: 'Accepted' }
+      })
+      break
+      
+    case 'TransactionEvent':
+      // TransactionEvent is handled by connection event handler
+      sendOCPPResponse(ws, messageId, {
+        status: 'Accepted',
+        statusInfo: {
+          reasonCode: 'TransactionEventAccepted'
+        }
+      })
+      break
+      
+    default:
+      logger.info(`⚠️ Unhandled OCPP action: ${action}`)
+      sendOCPPResponse(ws, messageId, {})
+  }
+}
+
+// Send OCPP Response
+function sendOCPPResponse(ws, messageId, payload) {
+  const response = [3, messageId, payload] // CALL_RESULT
+  ws.send(JSON.stringify(response))
+  logger.info(`📤 OCPP Response sent:`, response)
+}
+
+// Send OCPP Call to charger using enhanced manager
+async function sendOCPPCall(chargerId, action, payload) {
+  try {
+    const connection = ocppManager.getConnection(chargerId)
+    if (!connection || !connection.isConnected) {
+      logger.error(`❌ No connection to charger ${chargerId}`)
+      return
+    }
+    
+    await ocppManager.sendRequest(chargerId, action, payload)
+    logger.info(`📤 OCPP Call sent to ${chargerId}: ${action}`)
+  } catch (error) {
+    logger.error(`❌ Failed to send OCPP ${action} to ${chargerId}:`, error.message)
+  }
+}
 
 // Security and performance middleware
 app.use(helmet({
@@ -86,6 +449,11 @@ app.use(helmet({
 }))
 app.use(compression())
 app.use(morgan('combined'))
+
+// Custom security middleware
+app.use(AuthMiddleware.securityHeaders)
+app.use(AuthMiddleware.logRequests)
+app.use(AuthMiddleware.rateLimit(15 * 60 * 1000, 1000)) // 1000 requests per 15 minutes
 
 app.use(express.json({ limit: '10mb' }))
 app.use(express.urlencoded({ extended: true, limit: '10mb' }))
@@ -249,8 +617,14 @@ const CONFIG = {
   SESSION_TIMELINE_CLEANUP_INTERVAL: 300000 // 5 minutes
 }
 
-// Initialize AI-powered services (will be connected after simulatorState is defined)
-let loadBalancer, pricingEngine, gridIntegration
+// Initialize AI-powered services
+let loadBalancer, pricingEngine, gridIntegration, analyticsEngine
+
+// Import advanced analytics services
+import AnalyticsEngine from './analytics/AnalyticsEngine.js'
+import SmartLoadBalancer from './analytics/SmartLoadBalancer.js'
+import SmartPricingEngine from './analytics/SmartPricingEngine.js'
+import GridIntegrationService from './analytics/GridIntegrationService.js'
 
 // Session management locks and indexes
 const sessionLocks = new Map()
@@ -275,134 +649,18 @@ function isSessionLocked(sessionId) {
 }
 
 // Enhanced global state for the charging simulator
-let simulatorState = {
-  isRunning: false,
-  isPaused: false,
-  currentSessions: [],
-  totalSessions: 0,
-  totalEnergy: 0,
-  totalRevenue: 0,
-  ocppVersion: '1.6', // Default to OCPP 1.6-J
-  connectors: [
-    // Demo Site 1 - Downtown Mall (Connectors 1-6)
-    { id: 1, site: 'Downtown Mall', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 2, site: 'Downtown Mall', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 3, site: 'Downtown Mall', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 4, site: 'Downtown Mall', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 5, site: 'Downtown Mall', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 6, site: 'Downtown Mall', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    
-    // Demo Site 2 - Business District (Connectors 7-12)
-    { id: 7, site: 'Business District', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 8, site: 'Business District', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 9, site: 'Business District', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 10, site: 'Business District', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 11, site: 'Business District', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 12, site: 'Business District', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    
-    // Demo Site 3 - Highway Rest Stop (Connectors 13-18)
-    { id: 13, site: 'Highway Rest Stop', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 14, site: 'Highway Rest Stop', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 15, site: 'Highway Rest Stop', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 16, site: 'Highway Rest Stop', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 17, site: 'Highway Rest Stop', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() },
-    { id: 18, site: 'Highway Rest Stop', status: 'Available', availability: 'Operative', power: 0, current: 0, voltage: 0, session: null, errorCode: null, lastUpdate: new Date().toISOString() }
-  ],
-  historicalSessions: [],
-  powerHistory: [],
-  utilizationHistory: [],
+// OCPP system state - only for real OCPP connections
+let ocppSystemState = {
   messageId: 1,
-  simInterval: null,
   lastHeartbeat: new Date().toISOString(),
-  systemStatus: 'online',
-  alerts: []
+  systemStatus: 'online'
 }
 
-// Initialize indexes
-function initializeIndexes() {
-  simulatorState.connectors.forEach(connector => {
-    connectorIndex.set(connector.id, connector)
-  })
-}
+// Generate message ID function for OCPP
+function generateMessageId() { return ocppSystemState.messageId++ }
 
-// Generate message ID function
-function generateMessageId() { return simulatorState.messageId++ }
-
-// Enhanced vehicle types for simulation
-const vehicleTypes = [
-  { name: 'Tesla Model 3', capacity: 75, maxPower: 250, efficiency: 0.95, chargingCurve: 'fast' },
-  { name: 'Nissan Leaf', capacity: 62, maxPower: 100, efficiency: 0.93, chargingCurve: 'medium' },
-  { name: 'Audi E-Tron', capacity: 95, maxPower: 150, efficiency: 0.94, chargingCurve: 'fast' },
-  { name: 'BMW i3', capacity: 42, maxPower: 50, efficiency: 0.92, chargingCurve: 'slow' },
-  { name: 'Volkswagen ID.4', capacity: 82, maxPower: 125, efficiency: 0.94, chargingCurve: 'medium' },
-  { name: 'Ford Mustang Mach-E', capacity: 88, maxPower: 150, efficiency: 0.93, chargingCurve: 'fast' },
-  { name: 'Hyundai Kona', capacity: 64, maxPower: 77, efficiency: 0.93, chargingCurve: 'medium' },
-  { name: 'Kia Niro', capacity: 64, maxPower: 77, efficiency: 0.93, chargingCurve: 'medium' }
-]
-
-// Enhanced utility functions
-function rnd(n) { return Math.round(n * 100) / 100 }
+// Utility functions
 function now() { return new Date().toISOString() }
-function randomVehicle() { return vehicleTypes[Math.floor(Math.random() * vehicleTypes.length)] }
-
-// Data management functions to prevent memory leaks
-function addHistoricalSession(session) {
-  simulatorState.historicalSessions.unshift(session)
-  // Keep only the most recent sessions
-  if (simulatorState.historicalSessions.length > CONFIG.MAX_HISTORICAL_SESSIONS) {
-    simulatorState.historicalSessions = simulatorState.historicalSessions.slice(0, CONFIG.MAX_HISTORICAL_SESSIONS)
-  }
-}
-
-function addPowerHistoryEntry(entry) {
-  simulatorState.powerHistory.push(entry)
-  // Keep only recent power history
-  if (simulatorState.powerHistory.length > CONFIG.MAX_POWER_HISTORY) {
-    simulatorState.powerHistory = simulatorState.powerHistory.slice(-CONFIG.MAX_POWER_HISTORY)
-  }
-}
-
-function addUtilizationHistoryEntry(entry) {
-  simulatorState.utilizationHistory.push(entry)
-  // Keep only recent utilization history
-  if (simulatorState.utilizationHistory.length > CONFIG.MAX_UTILIZATION_HISTORY) {
-    simulatorState.utilizationHistory = simulatorState.utilizationHistory.slice(-CONFIG.MAX_UTILIZATION_HISTORY)
-  }
-}
-
-function addAlertToState(alert) {
-  simulatorState.alerts.unshift(alert)
-  // Keep only recent alerts
-  if (simulatorState.alerts.length > CONFIG.MAX_ALERTS) {
-    simulatorState.alerts = simulatorState.alerts.slice(0, CONFIG.MAX_ALERTS)
-  }
-}
-
-function limitTimelineData(timeline, maxPoints = CONFIG.MAX_TIMELINE_POINTS) {
-  if (timeline.length > maxPoints) {
-    // Keep every nth point to maintain data distribution
-    const step = Math.ceil(timeline.length / maxPoints)
-    return timeline.filter((_, index) => index % step === 0)
-  }
-  return timeline
-}
-
-// Optimized data access functions
-function getConnectorById(id) {
-  return connectorIndex.get(id)
-}
-
-function getSessionById(id) {
-  return sessionIndex.get(id)
-}
-
-function getSessionByConnectorId(connectorId) {
-  return simulatorState.currentSessions.find(s => s.connectorId === connectorId)
-}
-
-function addSessionToIndex(session) {
-  sessionIndex.set(session.id, session)
-}
 
 function removeSessionFromIndex(sessionId) {
   sessionIndex.delete(sessionId)
@@ -450,19 +708,7 @@ function cleanupOldSessions() {
       }
     }
     
-    // Cleanup timeline data for all current sessions
-    if (simulatorState.currentSessions && Array.isArray(simulatorState.currentSessions)) {
-      simulatorState.currentSessions.forEach(session => {
-        cleanupSessionTimeline(session)
-      })
-    }
-    
-    // Cleanup timeline data for recent historical sessions
-    if (simulatorState.historicalSessions && Array.isArray(simulatorState.historicalSessions)) {
-      simulatorState.historicalSessions.slice(0, 100).forEach(session => {
-        cleanupSessionTimeline(session)
-      })
-    }
+    // Timeline cleanup is now handled by database queries
     
     logger.debug('Session cleanup completed')
   } catch (error) {
@@ -497,300 +743,12 @@ function createOCPPError(messageId, errorCode, errorDescription) {
   }
 }
 
-// Enhanced charging session management
-function startChargingSession(connectorId) {
-  try {
-    const connector = getConnectorById(connectorId)
-    if (!connector) {
-      throw new Error(`Connector ${connectorId} not found`)
-    }
-    
-    if (connector.status !== 'Available') {
-      throw new Error(`Connector ${connectorId} is not available (status: ${connector.status})`)
-    }
-    
-    const vehicle = randomVehicle()
-    const initialSOC = Math.floor(20 + Math.random() * 30) // 20-50% initial SOC
-    const targetSOC = Math.floor(80 + Math.random() * 20) // 80-100% target SOC
-    
-    const session = {
-      id: `S${Date.now()}_${connectorId}`,
-      connectorId: connectorId,
-      vehicle: vehicle.name,
-      capacity: vehicle.capacity,
-      maxPower: vehicle.maxPower,
-      initialSOC: initialSOC,
-      currentSOC: initialSOC,
-      targetSOC: targetSOC,
-      startTime: now(),
-      lastUpdate: now(),
-      status: 'charging',
-      totalEnergy: 0,
-      currentPower: 0,
-      current: 0,
-      voltage: 400 + Math.random() * 100,
-      transactionId: Math.floor(Math.random() * 1000000),
-      meterStart: 0,
-      meterStop: 0,
-      sessionStartTime: Date.now(),
-      chargingCurve: vehicle.chargingCurve,
-      estimatedCompletion: null,
-      powerTimeline: [],
-      socTimeline: [],
-      sessionEvents: [
-        {
-          timestamp: now(),
-          event: 'Session Started',
-          details: 'Charging session initiated',
-          type: 'info'
-        },
-        {
-          timestamp: new Date(Date.now() + Math.random() * 30000).toISOString(),
-          event: 'Cable Plugged In',
-          details: `[${vehicle.name} ${vehicle.capacity} kWh]`,
-          type: 'info'
-        },
-        {
-          timestamp: new Date(Date.now() + 30000 + Math.random() * 30000).toISOString(),
-          event: 'Authorized (RFID_TOKEN)',
-          details: `After ${Math.floor(Math.random() * 30) + 10} seconds`,
-          type: 'success'
-        },
-        {
-          timestamp: new Date(Date.now() + 60000 + Math.random() * 30000).toISOString(),
-          event: 'Charging Started',
-          details: `${initialSOC}%`,
-          type: 'success'
-        }
-      ],
-      faultCodes: []
-    }
-    
-    // Update connector status
-    connector.status = 'Charging'
-    connector.session = session
-    connector.power = 0
-    connector.current = 0
-    connector.voltage = session.voltage
-    connector.lastUpdate = now()
-    
-    // Add to current sessions and indexes
-    simulatorState.currentSessions.push(session)
-    addSessionToIndex(session)
-    simulatorState.totalSessions++
-    
-    logger.info(`Started charging session ${session.id} on connector ${connectorId}`)
-    
-    // Emit OCPP StatusNotification
-    const statusNotification = createOCPPMessage(OCPP_16_ACTIONS.STATUS_NOTIFICATION, {
-      connectorId: connectorId,
-      errorCode: 'NoError',
-      status: 'Charging'
-    })
-    
-    io.emit('ocpp-message', statusNotification)
-    
-    // Emit immediate simulator update
-    emitSimulatorUpdate()
-    
-    return session
-  } catch (error) {
-    logger.error('Error starting charging session:', error.message)
-    throw error
-  }
-}
+// OCPP session management - handled by real OCPP connections
 
 // Enhanced charging session updates
 function updateChargingSessions() {
-  const startTime = Date.now()
-  try {
-    const currentTime = new Date()
-    
-    // Create a copy to avoid modification during iteration
-    const sessionsToUpdate = [...(simulatorState.currentSessions || [])]
-    
-    sessionsToUpdate.forEach(session => {
-      if (session.status === 'charging') {
-        // Acquire lock for this session
-        if (!acquireSessionLock(session.id)) {
-          logger.warn(`Session ${session.id} is locked, skipping update`)
+  // No simulator sessions - all sessions handled by real OCPP connections
           return
-        }
-        
-        try {
-          // Validate session consistency
-          if (!validateSessionConsistency(session)) {
-            logger.error(`Session ${session.id} failed consistency check`)
-            return
-          }
-          
-          // Calculate charging progress with more realistic timing
-        const timeDiff = Math.max(0, (currentTime - new Date(session.lastUpdate)) / 1000) // seconds
-        
-        if (timeDiff > 0) {
-          // Calculate charging power based on vehicle and SOC
-          const maxPower = Math.min(session.maxPower, 150) // Cap at 150kW for demo
-          let chargingPower = maxPower
-          
-          // Adjust power based on SOC (slower charging at higher SOC)
-          if (session.currentSOC > 80) {
-            chargingPower *= 0.5
-          } else if (session.currentSOC > 60) {
-            chargingPower *= 0.8
-          }
-          
-          // Add some realistic variation
-          chargingPower *= (0.9 + Math.random() * 0.2)
-          
-          // Calculate energy added
-          const energyAdded = (chargingPower * timeDiff) / 3600 // kWh
-          const newSOC = Math.min(session.targetSOC, session.currentSOC + (energyAdded / session.capacity) * 100)
-          
-          // Update session
-          session.currentPower = rnd(chargingPower)
-          session.current = rnd(chargingPower * 1000 / session.voltage)
-          session.currentSOC = rnd(newSOC)
-          session.totalEnergy = rnd(session.totalEnergy + energyAdded)
-          session.lastUpdate = now()
-          
-          // Record timeline data every 30 seconds
-          const sessionDuration = (new Date() - new Date(session.startTime)) / 1000 / 30 // 30-second intervals
-          const timeIndex = Math.round(sessionDuration)
-          
-          // Optimize: Check both timelines once and add data if missing
-          const hasPowerData = session.powerTimeline.some(p => p.time === timeIndex)
-          const hasSocData = session.socTimeline.some(s => s.time === timeIndex)
-          
-          if (!hasPowerData) {
-            session.powerTimeline.push({
-              time: timeIndex,
-              power: rnd(chargingPower)
-            })
-          }
-          if (!hasSocData) {
-            session.socTimeline.push({
-              time: timeIndex,
-              soc: rnd(newSOC)
-            })
-          }
-          
-          // Update connector using optimized lookup
-          const connector = getConnectorById(session.connectorId)
-          if (connector) {
-            connector.power = session.currentPower
-            connector.current = session.current
-            connector.lastUpdate = now()
-          }
-          
-          // Cleanup timeline data periodically
-          cleanupSessionTimeline(session)
-          
-          // Check if charging is complete
-          if (session.currentSOC >= session.targetSOC) {
-            session.status = 'completed'
-            session.endTime = now()
-            session.currentPower = 0
-            session.current = 0
-            session.meterStop = session.totalEnergy
-            
-            // Update connector
-            if (connector) {
-              connector.status = 'Available'
-              connector.power = 0
-              connector.current = 0
-              connector.voltage = 0
-              connector.session = null
-              connector.lastUpdate = now()
-            }
-            
-            // Move to historical sessions
-            addHistoricalSession(session)
-            simulatorState.totalEnergy += session.totalEnergy
-            simulatorState.totalRevenue += session.totalEnergy * 2.5
-            
-            // Remove from current sessions and indexes
-            simulatorState.currentSessions = simulatorState.currentSessions.filter(s => s.id !== session.id)
-            removeSessionFromIndex(session.id)
-            
-            logger.info(`Charging session ${session.id} completed on connector ${session.connectorId}`)
-            
-            // Emit OCPP messages
-            const stopTransaction = createOCPPMessage(OCPP_16_ACTIONS.STOP_TRANSACTION, {
-              transactionId: session.transactionId,
-              meterStop: Math.floor(session.totalEnergy * 1000),
-              timestamp: now(),
-              reason: 'Local'
-            })
-            
-            const statusNotification = createOCPPMessage(OCPP_16_ACTIONS.STATUS_NOTIFICATION, {
-              connectorId: session.connectorId,
-              errorCode: 'NoError',
-              status: 'Available'
-            })
-            
-            io.emit('ocpp-message', stopTransaction)
-            io.emit('ocpp-message', statusNotification)
-          }
-        }
-        
-        } catch (error) {
-          logger.error(`Error updating session ${session.id}:`, error.message)
-        } finally {
-          // Always release the lock
-          releaseSessionLock(session.id)
-        }
-      }
-    })
-    
-    // Update power history
-    const currentHour = new Date().getHours()
-    const totalPower = (simulatorState.currentSessions || []).reduce((sum, s) => sum + (s.currentPower || 0), 0)
-    
-    const existingPowerEntry = simulatorState.powerHistory.find(p => p.hour === currentHour)
-    if (existingPowerEntry) {
-      existingPowerEntry.power = totalPower
-      existingPowerEntry.timestamp = now()
-    } else {
-      addPowerHistoryEntry({
-        hour: currentHour,
-        power: totalPower,
-        timestamp: now()
-      })
-    }
-    
-    // Update utilization history
-    const currentSessionsLength = simulatorState.currentSessions ? simulatorState.currentSessions.length : 0
-    const connectorsLength = simulatorState.connectors ? simulatorState.connectors.length : 1
-    const utilization = (currentSessionsLength / connectorsLength) * 100
-    const existingUtilEntry = simulatorState.utilizationHistory.find(u => u.hour === currentHour)
-    if (existingUtilEntry) {
-      existingUtilEntry.percent = utilization
-      existingUtilEntry.timestamp = now()
-    } else {
-      addUtilizationHistoryEntry({
-        hour: currentHour,
-        percent: utilization,
-        timestamp: now()
-      })
-    }
-    
-    // Keep only last 24 hours of data
-    simulatorState.powerHistory = simulatorState.powerHistory.slice(-24)
-    simulatorState.utilizationHistory = simulatorState.utilizationHistory.slice(-24)
-    
-    // Performance monitoring
-    const updateTime = Date.now() - startTime
-    if (updateTime > 100) { // Log if update takes more than 100ms
-      logger.warn(`Session update took ${updateTime}ms for ${sessionsToUpdate.length} sessions`)
-    }
-    
-    // Update heartbeat
-    simulatorState.lastHeartbeat = now()
-    
-  } catch (error) {
-    logger.error('Error updating charging sessions:', error.message)
-    addAlert('error', 'Session update error', error.message)
-  }
 }
 
 // Function to automatically start random charging sessions
@@ -935,57 +893,8 @@ function resumeSimulator() {
 // Enhanced utility functions
 function emitSimulatorUpdate() {
   try {
-    // Create a safe copy of the state without circular references
-    const safeState = {
-      isRunning: simulatorState.isRunning,
-      isPaused: simulatorState.isPaused,
-      currentSessions: simulatorState.currentSessions.map(s => ({
-        id: s.id,
-        connectorId: s.connectorId,
-        vehicle: s.vehicle,
-        capacity: s.capacity,
-        maxPower: s.maxPower,
-        initialSOC: s.initialSOC,
-        currentSOC: s.currentSOC,
-        targetSOC: s.targetSOC,
-        startTime: s.startTime,
-        lastUpdate: s.lastUpdate,
-        status: s.status,
-        totalEnergy: s.totalEnergy,
-        currentPower: s.currentPower,
-        current: s.current,
-        voltage: s.voltage,
-        transactionId: s.transactionId,
-        meterStart: s.meterStart,
-        meterStop: s.meterStop,
-        chargingCurve: s.chargingCurve
-      })),
-      totalSessions: simulatorState.totalSessions,
-      totalEnergy: simulatorState.totalEnergy,
-      totalRevenue: simulatorState.totalRevenue,
-      ocppVersion: simulatorState.ocppVersion,
-      connectors: simulatorState.connectors.map(c => ({
-        id: c.id,
-        site: c.site,
-        status: c.status,
-        availability: c.availability,
-        power: c.power,
-        current: c.current,
-        voltage: c.voltage,
-        errorCode: c.errorCode,
-        lastUpdate: c.lastUpdate
-      })),
-      historicalSessions: simulatorState.historicalSessions.length,
-      powerHistory: simulatorState.powerHistory,
-      utilizationHistory: simulatorState.utilizationHistory,
-      messageId: simulatorState.messageId,
-      lastHeartbeat: simulatorState.lastHeartbeat,
-      systemStatus: simulatorState.systemStatus,
-      alerts: simulatorState.alerts
-    }
-    
     io.emit('simulator-update', {
-      state: safeState,
+      state: sanitizeStateForSocket(simulatorState),
       timestamp: now()
     })
   } catch (error) {
@@ -993,21 +902,303 @@ function emitSimulatorUpdate() {
   }
 }
 
-function addAlert(type, title, message) {
+function addAlert(type, title, message, severity = 'medium', metadata = {}) {
   const alert = {
     id: Date.now(),
     type,
     title,
     message,
+    severity,
+    metadata,
     timestamp: now(),
-    acknowledged: false
+    acknowledged: false,
+    resolved: false
   }
   
   addAlertToState(alert)
   
   io.emit('alert', alert)
+  io.emit('new-alert', alert)
+  
+  logger.warn(`🚨 Alert [${severity.toUpperCase()}]: ${title} - ${message}`)
   
   return alert
+}
+
+// Smart Alerting System with Predictive Maintenance
+function analyzePredictiveMaintenance() {
+  const now = Date.now()
+  const oneHourAgo = now - (60 * 60 * 1000)
+  const oneDayAgo = now - (24 * 60 * 60 * 1000)
+  
+  // Analyze connector health patterns
+  simulatorState.connectors.forEach(connector => {
+    const connectorId = connector.id
+    
+    // Check for frequent disconnections
+    const recentDisconnections = simulatorState.historicalSessions.filter(session => 
+      session.connectorId === connectorId && 
+      session.endTime > oneDayAgo &&
+      session.status === 'interrupted'
+    ).length
+    
+    if (recentDisconnections > 3) {
+      addAlert(
+        'maintenance',
+        `Frequent Disconnections Detected`,
+        `Connector ${connectorId} at ${connector.site} has experienced ${recentDisconnections} interruptions in the last 24 hours. Consider maintenance check.`,
+        'high',
+        { connectorId, site: connector.site, disconnectionCount: recentDisconnections }
+      )
+    }
+    
+    // Check for power degradation
+    const recentSessions = simulatorState.historicalSessions.filter(session => 
+      session.connectorId === connectorId && 
+      session.endTime > oneDayAgo
+    )
+    
+    if (recentSessions.length > 5) {
+      const avgPower = recentSessions.reduce((sum, session) => sum + (session.avgPower || 0), 0) / recentSessions.length
+      const maxPower = connector.maxPower || 50
+      const efficiency = (avgPower / maxPower) * 100
+      
+      if (efficiency < 70) {
+        addAlert(
+          'performance',
+          `Power Efficiency Degradation`,
+          `Connector ${connectorId} at ${connector.site} is operating at ${efficiency.toFixed(1)}% efficiency. Expected: >80%.`,
+          'medium',
+          { connectorId, site: connector.site, efficiency: efficiency.toFixed(1) }
+        )
+      }
+    }
+    
+    // Check for temperature anomalies (simulated)
+    if (connector.temperature && connector.temperature > 75) {
+      addAlert(
+        'thermal',
+        `High Temperature Warning`,
+        `Connector ${connectorId} at ${connector.site} temperature is ${connector.temperature}°C. Consider thermal management.`,
+        'high',
+        { connectorId, site: connector.site, temperature: connector.temperature }
+      )
+    }
+  })
+  
+  // Analyze site utilization patterns
+  const siteUtilization = new Map()
+  simulatorState.connectors.forEach(connector => {
+    const site = connector.site
+    if (!siteUtilization.has(site)) {
+      siteUtilization.set(site, { total: 0, available: 0, sessions: 0 })
+    }
+    
+    const siteData = siteUtilization.get(site)
+    siteData.total++
+    if (connector.status === 'available') siteData.available++
+    if (connector.status === 'charging') siteData.sessions++
+  })
+  
+  siteUtilization.forEach((data, site) => {
+    const utilization = ((data.total - data.available) / data.total) * 100
+    
+    // High utilization warning
+    if (utilization > 90) {
+      addAlert(
+        'capacity',
+        `High Site Utilization`,
+        `${site} is at ${utilization.toFixed(1)}% capacity. Consider expanding or load balancing.`,
+        'medium',
+        { site, utilization: utilization.toFixed(1) }
+      )
+    }
+    
+    // Low utilization opportunity
+    if (utilization < 20 && data.total > 4) {
+      addAlert(
+        'opportunity',
+        `Low Utilization Opportunity`,
+        `${site} is only ${utilization.toFixed(1)}% utilized. Consider marketing or pricing optimization.`,
+        'low',
+        { site, utilization: utilization.toFixed(1) }
+      )
+    }
+  })
+  
+  // Analyze revenue patterns
+  const recentRevenue = simulatorState.historicalSessions
+    .filter(session => session.endTime > oneDayAgo)
+    .reduce((sum, session) => sum + (session.revenue || 0), 0)
+  
+  const expectedRevenue = simulatorState.totalSessions * 15 // Expected $15 per session
+  const revenueEfficiency = (recentRevenue / expectedRevenue) * 100
+  
+  if (revenueEfficiency < 80) {
+    addAlert(
+      'revenue',
+      `Revenue Below Expectations`,
+      `Daily revenue is ${revenueEfficiency.toFixed(1)}% of expected. Consider pricing review.`,
+      'medium',
+      { actualRevenue: recentRevenue, expectedRevenue, efficiency: revenueEfficiency.toFixed(1) }
+    )
+  }
+  
+  // Check for system health
+  const errorConnectors = simulatorState.connectors.filter(c => c.status === 'error').length
+  if (errorConnectors > 0) {
+    addAlert(
+      'system',
+      `System Health Alert`,
+      `${errorConnectors} connector(s) in error state. Immediate attention required.`,
+      'high',
+      { errorCount: errorConnectors }
+    )
+  }
+}
+
+// Enhanced alert management
+// API endpoints for smart alerting system
+app.post('/api/alerts/:id/acknowledge', (req, res) => {
+  try {
+    const { id } = req.params
+    const alertId = parseInt(id)
+    
+    if (acknowledgeAlert(alertId)) {
+      res.json({ success: true, message: 'Alert acknowledged' })
+    } else {
+      res.status(404).json({ success: false, message: 'Alert not found' })
+    }
+  } catch (error) {
+    logger.error('Error acknowledging alert:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.post('/api/alerts/:id/resolve', (req, res) => {
+  try {
+    const { id } = req.params
+    const alertId = parseInt(id)
+    
+    if (resolveAlert(alertId)) {
+      res.json({ success: true, message: 'Alert resolved' })
+    } else {
+      res.status(404).json({ success: false, message: 'Alert not found' })
+    }
+  } catch (error) {
+    logger.error('Error resolving alert:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.get('/api/alerts/analytics', (req, res) => {
+  try {
+    const now = Date.now()
+    const oneDayAgo = now - (24 * 60 * 60 * 1000)
+    const oneWeekAgo = now - (7 * 24 * 60 * 60 * 1000)
+    
+    const recentAlerts = simulatorState.alerts.filter(alert => alert.timestamp > oneDayAgo)
+    const weeklyAlerts = simulatorState.alerts.filter(alert => alert.timestamp > oneWeekAgo)
+    
+    const analytics = {
+      total: simulatorState.alerts.length,
+      recent: recentAlerts.length,
+      weekly: weeklyAlerts.length,
+      byType: {},
+      bySeverity: {},
+      acknowledged: simulatorState.alerts.filter(a => a.acknowledged).length,
+      resolved: simulatorState.alerts.filter(a => a.resolved).length,
+      pending: simulatorState.alerts.filter(a => !a.acknowledged && !a.resolved).length
+    }
+    
+    // Count by type
+    simulatorState.alerts.forEach(alert => {
+      analytics.byType[alert.type] = (analytics.byType[alert.type] || 0) + 1
+      analytics.bySeverity[alert.severity] = (analytics.bySeverity[alert.severity] || 0) + 1
+    })
+    
+    res.json(analytics)
+  } catch (error) {
+    logger.error('Error getting alert analytics:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+// AI Insights API endpoints
+app.get('/api/insights', (req, res) => {
+  try {
+    const insights = generateAIInsights()
+    res.json({
+      success: true,
+      insights,
+      generatedAt: now(),
+      totalInsights: insights.length
+    })
+  } catch (error) {
+    logger.error('Error generating AI insights:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.get('/api/insights/:type', (req, res) => {
+  try {
+    const { type } = req.params
+    const allInsights = generateAIInsights()
+    const filteredInsights = allInsights.filter(insight => insight.type === type)
+    
+    res.json({
+      success: true,
+      insights: filteredInsights,
+      type,
+      generatedAt: now(),
+      totalInsights: filteredInsights.length
+    })
+  } catch (error) {
+    logger.error('Error generating filtered AI insights:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.get('/api/insights/analytics/summary', (req, res) => {
+  try {
+    const insights = generateAIInsights()
+    const summary = {
+      total: insights.length,
+      byType: {},
+      byImpact: {},
+      byCategory: {},
+      highImpact: insights.filter(i => i.impact === 'high').length,
+      mediumImpact: insights.filter(i => i.impact === 'medium').length,
+      lowImpact: insights.filter(i => i.impact === 'low').length,
+      avgConfidence: insights.reduce((sum, i) => sum + i.confidence, 0) / Math.max(insights.length, 1)
+    }
+    
+    insights.forEach(insight => {
+      summary.byType[insight.type] = (summary.byType[insight.type] || 0) + 1
+      summary.byImpact[insight.impact] = (summary.byImpact[insight.impact] || 0) + 1
+      summary.byCategory[insight.category] = (summary.byCategory[insight.category] || 0) + 1
+    })
+    
+    res.json({
+      success: true,
+      summary,
+      generatedAt: now()
+    })
+  } catch (error) {
+    logger.error('Error generating insights summary:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+function resolveAlert(alertId) {
+  const alert = simulatorState.alerts.find(a => a.id === alertId)
+  if (alert) {
+    alert.resolved = true
+    alert.resolvedAt = now()
+    logger.info(`Alert ${alertId} resolved`)
+    return true
+  }
+  return false
 }
 
 function acknowledgeAlert(alertId) {
@@ -1018,254 +1209,652 @@ function acknowledgeAlert(alertId) {
   }
 }
 
-// Initialize AI services after simulatorState is defined
-function initializeAIServices() {
-  try {
-    loadBalancer = new LoadBalancer()
-    pricingEngine = new SmartPricingEngine()
-    gridIntegration = new GridIntegration()
-    
-    // Connect services to simulator state
-    if (loadBalancer) {
-      loadBalancer.setSimulatorState(simulatorState)
+// AI-Powered Insights and Recommendations Engine
+function generateAIInsights() {
+  const insights = []
+  const now = Date.now()
+  const oneDayAgo = now - (24 * 60 * 60 * 1000)
+  const oneWeekAgo = now - (7 * 24 * 60 * 60 * 1000)
+  
+  // Analyze charging patterns
+  const recentSessions = simulatorState.historicalSessions.filter(s => s.endTime > oneDayAgo)
+  const weeklySessions = simulatorState.historicalSessions.filter(s => s.endTime > oneWeekAgo)
+  
+  // Peak usage analysis
+  const hourlyUsage = new Array(24).fill(0)
+  recentSessions.forEach(session => {
+    const hour = new Date(session.startTime).getHours()
+    hourlyUsage[hour]++
+  })
+  
+  const peakHour = hourlyUsage.indexOf(Math.max(...hourlyUsage))
+  const offPeakHours = hourlyUsage.map((count, hour) => ({ hour, count }))
+    .filter(h => h.count < Math.max(...hourlyUsage) * 0.3)
+    .map(h => h.hour)
+  
+  if (peakHour !== -1) {
+    insights.push({
+      type: 'optimization',
+      category: 'demand_management',
+      title: 'Peak Usage Optimization',
+      description: `Peak charging occurs at ${peakHour}:00. Consider dynamic pricing to encourage off-peak usage.`,
+      impact: 'high',
+      confidence: 0.85,
+      recommendations: [
+        'Implement time-of-use pricing with higher rates during peak hours',
+        'Offer incentives for off-peak charging (${offPeakHours.join(', ')}:00)',
+        'Consider load balancing across multiple sites'
+      ],
+      metrics: {
+        peakHour,
+        peakUsage: Math.max(...hourlyUsage),
+        offPeakHours,
+        totalSessions: recentSessions.length
+      }
+    })
+  }
+  
+  // Revenue optimization analysis
+  const totalRevenue = recentSessions.reduce((sum, s) => sum + (s.revenue || 0), 0)
+  const avgRevenuePerSession = totalRevenue / Math.max(recentSessions.length, 1)
+  const expectedRevenue = recentSessions.length * 15 // Expected $15 per session
+  
+  if (avgRevenuePerSession < 12) {
+    insights.push({
+      type: 'revenue',
+      category: 'pricing_optimization',
+      title: 'Revenue Optimization Opportunity',
+      description: `Average revenue per session is $${avgRevenuePerSession.toFixed(2)}, below industry standard of $15.`,
+      impact: 'medium',
+      confidence: 0.90,
+      recommendations: [
+        'Review and adjust pricing structure',
+        'Implement premium charging options for faster charging',
+        'Add value-added services (WiFi, amenities)',
+        'Consider membership or subscription models'
+      ],
+      metrics: {
+        currentAvgRevenue: avgRevenuePerSession,
+        expectedRevenue,
+        revenueGap: expectedRevenue - totalRevenue,
+        totalSessions: recentSessions.length
+      }
+    })
+  }
+  
+  // Site utilization analysis
+  const siteAnalysis = new Map()
+  simulatorState.connectors.forEach(connector => {
+    const site = connector.site
+    if (!siteAnalysis.has(site)) {
+      siteAnalysis.set(site, {
+        totalConnectors: 0,
+        availableConnectors: 0,
+        chargingConnectors: 0,
+        sessions: 0,
+        revenue: 0
+      })
     }
     
-    logger.info('🚀 AI-powered services initialized successfully')
+    const data = siteAnalysis.get(site)
+    data.totalConnectors++
+    if (connector.status === 'available') data.availableConnectors++
+    if (connector.status === 'charging') data.chargingConnectors++
+  })
+  
+  // Add session data to site analysis
+  recentSessions.forEach(session => {
+    const site = simulatorState.connectors.find(c => c.id === session.connectorId)?.site
+    if (site && siteAnalysis.has(site)) {
+      const data = siteAnalysis.get(site)
+      data.sessions++
+      data.revenue += session.revenue || 0
+    }
+  })
+  
+  siteAnalysis.forEach((data, site) => {
+    const utilization = ((data.totalConnectors - data.availableConnectors) / data.totalConnectors) * 100
+    const revenuePerConnector = data.revenue / Math.max(data.totalConnectors, 1)
+    
+    if (utilization > 80) {
+      insights.push({
+        type: 'capacity',
+        category: 'expansion',
+        title: `${site} Expansion Recommended`,
+        description: `${site} is operating at ${utilization.toFixed(1)}% capacity. Consider adding more connectors.`,
+        impact: 'high',
+        confidence: 0.80,
+        recommendations: [
+          'Add 2-4 additional connectors to meet demand',
+          'Implement load balancing to optimize existing capacity',
+          'Consider fast-charging options for high-traffic periods'
+        ],
+        metrics: {
+          site,
+          utilization: utilization.toFixed(1),
+          totalConnectors: data.totalConnectors,
+          revenuePerConnector: revenuePerConnector.toFixed(2)
+        }
+      })
+    }
+    
+    if (utilization < 30 && data.totalConnectors > 4) {
+      insights.push({
+        type: 'marketing',
+        category: 'promotion',
+        title: `${site} Marketing Opportunity`,
+        description: `${site} has low utilization (${utilization.toFixed(1)}%). Consider promotional campaigns.`,
+        impact: 'medium',
+        confidence: 0.75,
+        recommendations: [
+          'Launch promotional pricing campaigns',
+          'Partner with local businesses for cross-promotion',
+          'Improve site visibility and signage',
+          'Consider location-based marketing'
+        ],
+        metrics: {
+          site,
+          utilization: utilization.toFixed(1),
+          totalConnectors: data.totalConnectors,
+          sessions: data.sessions
+        }
+      })
+    }
+  })
+  
+  // Energy efficiency analysis
+  const totalEnergy = recentSessions.reduce((sum, s) => sum + (s.totalEnergy || 0), 0)
+  const avgSessionDuration = recentSessions.reduce((sum, s) => sum + (s.endTime - s.startTime), 0) / Math.max(recentSessions.length, 1)
+  const avgPower = totalEnergy / (avgSessionDuration / 3600000) // Convert ms to hours
+  
+  if (avgPower < 30) {
+    insights.push({
+      type: 'efficiency',
+      category: 'performance',
+      title: 'Low Average Charging Power',
+      description: `Average charging power is ${avgPower.toFixed(1)}kW, below optimal range of 40-50kW.`,
+      impact: 'medium',
+      confidence: 0.85,
+      recommendations: [
+        'Upgrade to higher-power charging stations',
+        'Implement smart charging to optimize power delivery',
+        'Review and maintain charging equipment',
+        'Consider battery preconditioning for faster charging'
+      ],
+      metrics: {
+        avgPower: avgPower.toFixed(1),
+        avgSessionDuration: (avgSessionDuration / 60000).toFixed(1), // Convert to minutes
+        totalEnergy,
+        totalSessions: recentSessions.length
+      }
+    })
+  }
+  
+  // Customer satisfaction analysis (simulated)
+  const interruptedSessions = recentSessions.filter(s => s.status === 'interrupted').length
+  const interruptionRate = (interruptedSessions / Math.max(recentSessions.length, 1)) * 100
+  
+  if (interruptionRate > 5) {
+    insights.push({
+      type: 'reliability',
+      category: 'maintenance',
+      title: 'High Session Interruption Rate',
+      description: `${interruptionRate.toFixed(1)}% of sessions are interrupted, indicating reliability issues.`,
+      impact: 'high',
+      confidence: 0.90,
+      recommendations: [
+        'Implement predictive maintenance program',
+        'Upgrade aging charging equipment',
+        'Improve network connectivity and monitoring',
+        'Train staff on troubleshooting procedures'
+      ],
+      metrics: {
+        interruptionRate: interruptionRate.toFixed(1),
+        interruptedSessions,
+        totalSessions: recentSessions.length
+      }
+    })
+  }
+  
+  // Environmental impact analysis
+  const renewablePercentage = simulatorState.renewablePercentage || 0
+  const totalCO2Saved = totalEnergy * 0.4 * (renewablePercentage / 100) // kg CO2 per kWh
+  
+  insights.push({
+    type: 'sustainability',
+    category: 'environmental',
+    title: 'Environmental Impact',
+    description: `Charging operations have saved approximately ${totalCO2Saved.toFixed(1)}kg of CO2 emissions.`,
+    impact: 'low',
+    confidence: 0.95,
+    recommendations: [
+      'Increase renewable energy sourcing',
+      'Implement carbon offset programs',
+      'Promote environmental benefits to customers',
+      'Consider solar panel installation at sites'
+    ],
+    metrics: {
+      co2Saved: totalCO2Saved.toFixed(1),
+      renewablePercentage,
+      totalEnergy,
+      sessions: recentSessions.length
+    }
+  })
+  
+  return insights
+}
+
+// Initialize AI services with advanced analytics
+async function initializeAIServices() {
+  try {
+    // Initialize advanced analytics services
+    analyticsEngine = new AnalyticsEngine(dbManager)
+    loadBalancer = new SmartLoadBalancer()
+    pricingEngine = new SmartPricingEngine()
+    gridIntegration = new GridIntegrationService()
+    
+    // Initialize analytics engine
+    await analyticsEngine.initialize()
+    
+    // Connect services to OCPP system state
+    if (loadBalancer) {
+      loadBalancer.setOCPPSystemState(ocppSystemState)
+    }
+    
+    // Start all services
+    loadBalancer.start()
+    pricingEngine.start()
+    gridIntegration.start()
+    
+    logger.info('🚀 Advanced AI-powered services initialized successfully')
   } catch (error) {
     logger.error('Failed to initialize AI services:', error)
   }
 }
 
-// Enhanced sample data initialization
-function initializeSampleData() {
+// Initialize empty data structures for production
+async function initializeProductionData() {
   try {
-    // Add some sample power history
-    for (let hour = 0; hour < 24; hour++) {
-      simulatorState.powerHistory.push({
-        hour: hour,
-        power: Math.max(0, Math.floor(Math.random() * 100)),
-        timestamp: new Date().toISOString()
-      })
+    // Initialize OCPP system state
+    ocppSystemState.connections = 0
+    
+    // Get current active sessions count from database
+    try {
+      const activeSessionsResult = await dbManager.query('SELECT COUNT(*) as count FROM transactions WHERE status = $1', ['Active'])
+      ocppSystemState.activeSessions = parseInt(activeSessionsResult.rows[0].count) || 0
+      logger.info(`🔍 Initialized active sessions count: ${ocppSystemState.activeSessions}`)
+    } catch (error) {
+      logger.error('Error getting active sessions count:', error)
+      ocppSystemState.activeSessions = 0
     }
     
-    // Add some sample utilization history
-    for (let hour = 0; hour < 24; hour++) {
-      simulatorState.utilizationHistory.push({
-        hour: hour,
-        percent: Math.max(0, Math.min(100, Math.floor(Math.random() * 80) + 20)),
-        timestamp: new Date().toISOString()
-      })
-    }
-    
-    // Add 30 historical sessions from yesterday for training purposes
-    const yesterday = new Date()
-    yesterday.setDate(yesterday.getDate() - 1)
-    yesterday.setHours(0, 0, 0, 0) // Start of yesterday
-    
-    for (let i = 0; i < 30; i++) {
-      const vehicle = vehicleTypes[Math.floor(Math.random() * vehicleTypes.length)]
-      
-      // Create sessions throughout yesterday (24 hours)
-      const sessionHour = Math.floor(Math.random() * 24)
-      const sessionMinute = Math.floor(Math.random() * 60)
-      const startTime = new Date(yesterday)
-      startTime.setHours(sessionHour, sessionMinute, 0, 0)
-      
-      // Session duration between 30 minutes and 4 hours
-      const durationMinutes = Math.floor(Math.random() * 210) + 30 // 30-240 minutes
-      const endTime = new Date(startTime.getTime() + durationMinutes * 60000)
-      
-      const totalEnergy = Math.max(0, Math.floor(Math.random() * 40) + 10)
-      const initialSOC = Math.max(0, Math.min(100, Math.floor(Math.random() * 30) + 20))
-      const finalSOC = Math.min(100, initialSOC + Math.floor(Math.random() * 30) + 20)
-      
-      // Generate timeline data for historical session
-      const powerTimeline = []
-      const socTimeline = []
-      const sessionEvents = []
-      const faultCodes = []
-      const sessionDurationMinutes = Math.floor((endTime - startTime) / 60000)
-      
-      // Generate session events
-      const sessionStartTime = new Date(startTime)
-      sessionEvents.push({
-        timestamp: sessionStartTime.toISOString(),
-        event: 'Session Started',
-        details: 'Charging session initiated',
-        type: 'info'
-      })
-      
-      // Cable plugged in event (within first minute)
-      const cablePlugTime = new Date(startTime.getTime() + Math.random() * 60000)
-      sessionEvents.push({
-        timestamp: cablePlugTime.toISOString(),
-        event: 'Cable Plugged In',
-        details: `[${vehicle.name} ${vehicle.capacity} kWh]`,
-        type: 'info'
-      })
-      
-      // Authorization event (within first 2 minutes)
-      const authTime = new Date(startTime.getTime() + (60000 + Math.random() * 60000))
-      sessionEvents.push({
-        timestamp: authTime.toISOString(),
-        event: 'Authorized (RFID_TOKEN)',
-        details: `After ${Math.round((authTime - startTime) / 1000)} seconds`,
-        type: 'success'
-      })
-      
-      // Charging started event
-      const chargingStartTime = new Date(startTime.getTime() + (120000 + Math.random() * 60000))
-      sessionEvents.push({
-        timestamp: chargingStartTime.toISOString(),
-        event: 'Charging Started',
-        details: `${initialSOC}%`,
-        type: 'success'
-      })
-      
-      // Generate some random fault codes (10% chance)
-      if (Math.random() < 0.1) {
-        const faultTime = new Date(startTime.getTime() + Math.random() * (endTime - startTime))
-        const faultTypes = [
-          { code: 'EVCC_001', description: 'Communication timeout with vehicle', severity: 'warning' },
-          { code: 'CP_002', description: 'Ground fault detected', severity: 'error' },
-          { code: 'OCPP_003', description: 'OCPP connection lost', severity: 'warning' },
-          { code: 'TEMP_004', description: 'Temperature sensor fault', severity: 'warning' },
-          { code: 'METER_005', description: 'Energy meter calibration error', severity: 'error' }
-        ]
-        const fault = faultTypes[Math.floor(Math.random() * faultTypes.length)]
-        faultCodes.push({
-          timestamp: faultTime.toISOString(),
-          code: fault.code,
-          description: fault.description,
-          severity: fault.severity,
-          resolved: Math.random() < 0.7 // 70% chance of being resolved
-        })
-        
-        sessionEvents.push({
-          timestamp: faultTime.toISOString(),
-          event: 'Fault Detected',
-          details: `${fault.code}: ${fault.description}`,
-          type: fault.severity === 'error' ? 'error' : 'warning'
-        })
-      }
-      
-      // Charging ongoing events (every 10-15 minutes)
-      for (let i = 0; i < sessionDurationMinutes; i += Math.floor(Math.random() * 5) + 10) {
-        const eventTime = new Date(startTime.getTime() + i * 60000)
-        const socAtTime = initialSOC + (finalSOC - initialSOC) * (i / sessionDurationMinutes)
-        const energyAtTime = (i / sessionDurationMinutes) * totalEnergy
-        
-        sessionEvents.push({
-          timestamp: eventTime.toISOString(),
-          event: 'Charging Ongoing',
-          details: `${Math.round(socAtTime)}% ${Math.round(socAtTime + 2)}%, +${energyAtTime.toFixed(1)} kWh`,
-          type: 'info'
-        })
-      }
-      
-      // Session completed event
-      sessionEvents.push({
-        timestamp: endTime.toISOString(),
-        event: 'Session Completed',
-        details: `Final SoC: ${finalSOC}%, Total Energy: ${totalEnergy.toFixed(1)} kWh`,
-        type: 'success'
-      })
-      
-      // Sort events by timestamp
-      sessionEvents.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp))
-      
-      for (let minute = 0; minute <= sessionDurationMinutes; minute++) {
-        // Simulate realistic charging curve
-        let power = Math.min(vehicle.maxPower, 150) * (0.9 + Math.random() * 0.2)
-        
-        // Reduce power as SOC increases (realistic charging curve)
-        const socProgress = minute / sessionDurationMinutes
-        if (socProgress > 0.8) {
-          power *= 0.5
-        } else if (socProgress > 0.6) {
-          power *= 0.8
+    // Start periodic cleanup of orphaned sessions
+    setInterval(async () => {
+      try {
+        // Clean up sessions for chargers that are no longer connected
+        const connectedChargers = Array.from(ocppManager.connections.keys())
+        if (connectedChargers.length > 0) {
+          // Use a simpler approach with IN clause for connected chargers
+          const connectedChargersList = connectedChargers.map(id => `'${id}'`).join(',')
+          const result = await dbManager.query(
+            `UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE charger_id NOT IN (${connectedChargersList}) AND status = $3 AND end_time IS NULL`,
+            ['Completed', 'ConnectionLost', 'Active']
+          )
+          if (result.rowCount > 0) {
+            logger.info(`🧹 Periodic cleanup: removed ${result.rowCount} orphaned sessions`)
+          }
+        } else {
+          // If no connections, clean up all active sessions
+          const result = await dbManager.query(
+            'UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE status = $3 AND end_time IS NULL',
+            ['Completed', 'ConnectionLost', 'Active']
+          )
+          if (result.rowCount > 0) {
+            logger.info(`🧹 Periodic cleanup: removed ${result.rowCount} orphaned sessions (no connections)`)
+          }
         }
-        
-        const soc = initialSOC + (finalSOC - initialSOC) * (minute / sessionDurationMinutes)
-        
-        powerTimeline.push({ time: minute, power: Math.round(power * 100) / 100 })
-        socTimeline.push({ time: minute, soc: Math.round(soc * 100) / 100 })
+      } catch (error) {
+        logger.error('Error in periodic cleanup:', error)
       }
-      
-      addHistoricalSession({
-        id: `HIST_${yesterday.getFullYear()}${(yesterday.getMonth() + 1).toString().padStart(2, '0')}${yesterday.getDate().toString().padStart(2, '0')}_${i.toString().padStart(3, '0')}`,
-        connectorId: (i % 8) + 1,
-        vehicle: vehicle.name,
-        capacity: Math.max(0, vehicle.capacity),
-        maxPower: Math.max(0, vehicle.maxPower),
-        initialSOC: initialSOC,
-        currentSOC: finalSOC,
-        targetSOC: Math.min(100, finalSOC + Math.floor(Math.random() * 10)),
-        startTime: startTime.toISOString(),
-        endTime: endTime.toISOString(),
-        status: 'completed',
-        totalEnergy: totalEnergy,
-        currentPower: 0,
-        current: 0,
-        voltage: Math.max(0, 400 + Math.random() * 100),
-        transactionId: Math.floor(Math.random() * 1000000),
-        meterStart: 0,
-        meterStop: totalEnergy,
-        powerTimeline: limitTimelineData(powerTimeline),
-        socTimeline: limitTimelineData(socTimeline),
-        sessionEvents: sessionEvents,
-        faultCodes: faultCodes
-      })
-      
-      simulatorState.totalSessions++
-      simulatorState.totalEnergy += totalEnergy
-      simulatorState.totalRevenue += totalEnergy * 2.5
-    }
+    }, 5000) // Check every 5 seconds for faster response
     
-    logger.info('Sample data initialized successfully with 30 historical sessions')
+    logger.info('OCPP system state initialized with periodic cleanup')
   } catch (error) {
-    logger.error('Error initializing sample data:', error.message)
-    addAlert('error', 'Initialization Error', 'Failed to initialize sample data')
+    logger.error('Error initializing data structures:', error.message)
   }
 }
 
-// Enhanced API Routes
-app.get('/api/dashboard/summary', (req, res) => {
+// ==== OCPP Routes ====
+
+// Chargers are populated dynamically from database and real OCPP connections
+
+// OCPP API Routes
+// OCPP chargers are now managed through the main /api/sites endpoint
+
+app.post('/api/ocpp/setChargingProfile', (req, res) => {
+  const { connectorId, chargingProfile } = req.body
+  
+  logger.info('📤 Received SetChargingProfile:', {
+    connectorId,
+    chargingProfile
+  })
+
+  // Simulate processing delay
+  setTimeout(() => {
+    res.json({
+      success: true,
+      message: 'Charging profile set successfully',
+      data: {
+        connectorId,
+        chargingProfileId: chargingProfile.chargingProfileId,
+        status: 'Accepted'
+      }
+    })
+  }, 100)
+})
+
+app.post('/api/ocpp/clearChargingProfile', (req, res) => {
+  const { connectorId, chargingProfileId } = req.body
+  
+  logger.info('📤 Received ClearChargingProfile:', {
+    connectorId,
+    chargingProfileId
+  })
+
+  res.json({
+    success: true,
+    message: 'Charging profile cleared successfully',
+    data: {
+      connectorId,
+      chargingProfileId,
+      status: 'Accepted'
+    }
+  })
+})
+
+app.post('/api/ocpp/remoteStartTransaction', async (req, res) => {
   try {
-    const activeConnectors = (simulatorState.connectors || []).filter(c => c.status === 'Charging').length
-    const totalPower = Math.max(0, (simulatorState.currentSessions || []).reduce((sum, s) => sum + (s.currentPower || 0), 0))
+    const { chargerId, connectorId, idTag } = req.body
+    
+    logger.info('📤 Received RemoteStartTransaction:', {
+      chargerId,
+      connectorId,
+      idTag
+    })
+
+    // Check if we have an active OCPP connection
+    const connection = ocppManager.getConnection(chargerId)
+    if (connection && connection.isConnected) {
+      // Use real OCPP command
+      try {
+        const response = await ocppManager.remoteStartTransaction(chargerId, connectorId, idTag)
+        logger.info(`✅ OCPP RemoteStartTransaction response:`, response)
+        
+        res.json({
+          success: true,
+          message: `OCPP RemoteStartTransaction sent to ${chargerId}`,
+          data: {
+            chargerId,
+            connectorId,
+            idTag,
+            status: response.status,
+            ocppResponse: response
+          }
+        })
+      } catch (ocppError) {
+        logger.error(`❌ OCPP RemoteStartTransaction failed for ${chargerId}:`, ocppError.message)
+        res.status(500).json({ 
+          success: false, 
+          message: `OCPP command failed: ${ocppError.message}` 
+        })
+      }
+    } else {
+      // No active OCPP connection
+      res.status(503).json({
+          success: false,
+        message: 'No active OCPP connection to charger'
+      })
+    }
+  } catch (error) {
+    logger.error('RemoteStartTransaction error:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.post('/api/ocpp/remoteStopTransaction', async (req, res) => {
+  try {
+    const { transactionId, chargerId } = req.body
+    
+    logger.info('📤 Received RemoteStopTransaction:', {
+      transactionId,
+      chargerId
+    })
+
+    // Check if we have an active OCPP connection
+    const connection = ocppManager.getConnection(chargerId)
+    if (connection && connection.isConnected) {
+      // Use real OCPP command
+      try {
+        const response = await ocppManager.remoteStopTransaction(chargerId, transactionId)
+        logger.info(`✅ OCPP RemoteStopTransaction response:`, response)
+        
+        res.json({
+          success: true,
+          message: `OCPP RemoteStopTransaction sent to ${chargerId}`,
+          data: {
+            chargerId,
+            transactionId,
+            status: response.status,
+            ocppResponse: response
+          }
+        })
+      } catch (ocppError) {
+        logger.error(`❌ OCPP RemoteStopTransaction failed for ${chargerId}:`, ocppError.message)
+        res.status(500).json({ 
+          success: false, 
+          message: `OCPP command failed: ${ocppError.message}` 
+        })
+      }
+    } else {
+      // No active OCPP connection
+      res.status(503).json({
+          success: false,
+        message: 'No active OCPP connection to charger'
+      })
+    }
+  } catch (error) {
+    logger.error('RemoteStopTransaction error:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.post('/api/ocpp/changeConfiguration', (req, res) => {
+  const { key, value } = req.body
+  
+  logger.info('📤 Received ChangeConfiguration:', {
+    key,
+    value
+  })
+
+  res.json({
+    success: true,
+    message: 'Configuration changed successfully',
+    data: {
+      key,
+      value,
+      status: 'Accepted'
+    }
+  })
+})
+
+app.post('/api/ocpp/getConfiguration', (req, res) => {
+  const { key } = req.body
+  
+  console.log('📤 Received GetConfiguration:', {
+    key
+  })
+
+  // Default configuration values for OCPP chargers
+  const configValues = {
+    'HeartbeatInterval': '300',
+    'MeterValuesSampleInterval': '60',
+    'NumberOfConnectors': '1',
+    'AuthorizeRemoteTxRequests': 'true',
+    'LocalAuthorizeOffline': 'true',
+    'AllowOfflineTxForUnknownId': 'false'
+  }
+
+  const values = Array.isArray(key) 
+    ? key.map(k => ({ key: k, value: configValues[k] || '' }))
+    : [{ key, value: configValues[key] || '' }]
+
+  res.json({
+    success: true,
+    message: 'Configuration retrieved successfully',
+    data: {
+      configurationKey: values
+    }
+  })
+})
+
+app.post('/api/ocpp/reset', (req, res) => {
+  const { type } = req.body // 'Hard' or 'Soft'
+  
+  console.log('📤 Received Reset:', {
+    type
+  })
+
+  res.json({
+    success: true,
+    message: 'Reset command sent successfully',
+    data: {
+      type,
+      status: 'Accepted'
+    }
+  })
+})
+
+app.post('/api/ocpp/unlockConnector', (req, res) => {
+  const { connectorId } = req.body
+  
+  console.log('📤 Received UnlockConnector:', {
+    connectorId
+  })
+
+  res.json({
+    success: true,
+    message: 'Unlock command sent successfully',
+    data: {
+      connectorId,
+      status: 'Unlocked'
+    }
+  })
+})
+
+// VDV463 API endpoints - removed duplicate endpoint
+
+// Enhanced API Routes
+app.get('/api/dashboard/summary', async (req, res) => {
+  try {
+    // Get OCPP charger data from database (simulators run in Docker)
+    const chargers = await dbManager.query('SELECT * FROM chargers ORDER BY id')
+    const totalChargers = chargers.rows.length
+    
+    // Get active sessions to determine real connector status
+    const activeSessions = await dbManager.query(
+      'SELECT charger_id FROM transactions WHERE status = $1 AND end_time IS NULL',
+      ['Active']
+    )
+    
+    // Count active chargers based on active sessions (source of truth)
+    const activeChargers = activeSessions.rows.length
+    const activeTransactions = await dbManager.query('SELECT COUNT(*) as count FROM transactions WHERE status = $1', ['Active'])
+    const activeCount = parseInt(activeTransactions.rows[0].count)
+    
+    // Calculate power metrics from all sessions (active and completed)
+    const powerMetrics = await dbManager.query(`
+      SELECT 
+        AVG(power) as avg_power_kw,
+        MAX(power) as peak_power_kw,
+        SUM(power) as total_power_kw
+      FROM transactions 
+      WHERE status IN ('Active', 'Completed') AND power > 0
+    `)
+    
+    // Calculate total energy from completed sessions (using current_meter_value)
+    const energyMetrics = await dbManager.query(`
+      SELECT 
+        SUM(current_meter_value) as total_energy_wh
+      FROM transactions 
+      WHERE status = 'Completed' AND current_meter_value > 0
+    `)
+    
+    const totalEnergyWh = parseFloat(energyMetrics.rows[0].total_energy_wh || 0)
+    const avgPowerKw = parseFloat(powerMetrics.rows[0].avg_power_kw || 0)
+    const peakPowerKw = parseFloat(powerMetrics.rows[0].peak_power_kw || 0)
+    const totalPowerKw = parseFloat(powerMetrics.rows[0].total_power_kw || 0)
+    
+    // Energy is already in kWh, calculate revenue (€0.25 per kWh)
+    const totalEnergyKwh = totalEnergyWh.toFixed(1)
+    const revenue = (totalEnergyWh * 0.25).toFixed(0)
+    
+    // Calculate current power from active sessions
+    const currentPowerResult = await dbManager.query(`
+      SELECT COALESCE(SUM(power), 0) as current_power 
+      FROM transactions 
+      WHERE status = 'Active' AND power IS NOT NULL AND power > 0
+    `)
+    const currentPowerKw = parseFloat(currentPowerResult.rows[0].current_power) || 0
     
     const kpis = [
-      { label: 'Total Energy', value: `${Math.max(0, simulatorState.totalEnergy).toFixed(0)} kWh` },
-      { label: 'Active Sessions', value: activeConnectors.toString() },
-      { label: 'Total Power', value: `${totalPower.toFixed(0)} kW` },
-      { label: 'Connectors', value: `${activeConnectors}/${(simulatorState.connectors || []).length}` },
+      { label: 'Total Energy', value: `${totalEnergyKwh} kWh` },
+      { label: 'Active Sessions', value: activeCount.toString() },
+      { label: 'Current Power', value: `${currentPowerKw.toFixed(1)} kW` },
+      { label: 'Total Power', value: `${totalPowerKw.toFixed(1)} kW` },
+      { label: 'Peak Power', value: `${peakPowerKw.toFixed(1)} kW` },
+      { label: 'Avg Power', value: `${avgPowerKw.toFixed(1)} kW` },
+      { label: 'Connectors', value: `${activeChargers}/${totalChargers}` },
       { label: 'Uptime', value: '99.8%' },
-      { label: 'Revenue', value: `€${Math.max(0, simulatorState.totalRevenue).toFixed(0)}` },
+      { label: 'Revenue', value: `€${revenue}` },
       { label: 'Efficiency', value: '94.2%' }
     ]
     
-    // Ensure all data is valid before sending
-    const safePowerHistory = simulatorState.powerHistory.map(p => ({
-      power: Math.max(0, p.power || 0),
-      time: `${p.hour.toString().padStart(2, '0')}:00`
-    }))
+    // Create connector status from chargers and active sessions
+    const connectorStatus = chargers.rows.map(charger => {
+      // Check if this charger has an active session
+      const hasActiveSession = activeSessions.rows.some(session => session.charger_id === charger.id)
+      
+      // Use active session status as the source of truth
+      return {
+        status: hasActiveSession ? 'charging' : 'available',
+        connectorId: charger.id
+      }
+    })
     
-    const safeUtilizationHistory = simulatorState.utilizationHistory.map(u => ({
-      percent: Math.max(0, Math.min(100, u.percent || 0)),
-      time: `${u.hour.toString().padStart(2, '0')}:00`
-    }))
+    // Generate power timeline data for the last 24 hours
+    const powerTimeline = await dbManager.query(`
+      SELECT 
+        DATE_TRUNC('hour', start_time) as hour,
+        AVG(power) as avg_power,
+        MAX(power) as peak_power
+      FROM transactions 
+      WHERE start_time >= NOW() - INTERVAL '24 hours' 
+        AND power > 0
+      GROUP BY DATE_TRUNC('hour', start_time)
+      ORDER BY hour
+    `)
     
-    const safeConnectorStatus = simulatorState.connectors.map(c => ({
-      status: c.status.toLowerCase(),
-      connectorId: c.id
+    const power = powerTimeline.rows.map(row => ({
+      time: new Date(row.hour).toISOString(),
+      power: parseFloat(row.avg_power || 0),
+      peak: parseFloat(row.peak_power || 0)
     }))
     
     res.json({
       kpis,
-      power: safePowerHistory,
-      utilization: safeUtilizationHistory,
-      connectorStatus: safeConnectorStatus
+      power,
+      utilization: [],
+      connectorStatus: connectorStatus
     })
   } catch (error) {
     logger.error('Error in dashboard summary:', error.message)
@@ -1273,64 +1862,9 @@ app.get('/api/dashboard/summary', (req, res) => {
   }
 })
 
-app.get('/api/simulator/status', (req, res) => {
-  try {
-    res.json({
-      isRunning: simulatorState.isRunning,
-      isPaused: simulatorState.isPaused,
-      ocppVersion: simulatorState.ocppVersion,
-      activeSessions: simulatorState.currentSessions.length,
-      totalConnectors: simulatorState.connectors.length,
-      systemStatus: simulatorState.systemStatus,
-      lastHeartbeat: simulatorState.lastHeartbeat,
-      currentSessions: simulatorState.currentSessions.map(s => ({
-        id: s.id,
-        connectorId: s.connectorId,
-        vehicle: s.vehicle,
-        capacity: s.capacity,
-        maxPower: s.maxPower,
-        initialSOC: s.initialSOC,
-        currentSOC: s.currentSOC,
-        targetSOC: s.targetSOC,
-        startTime: s.startTime,
-        lastUpdate: s.lastUpdate,
-        status: s.status,
-        totalEnergy: s.totalEnergy,
-        currentPower: s.currentPower,
-        current: s.current,
-        voltage: s.voltage,
-        transactionId: s.transactionId,
-        meterStart: s.meterStart,
-        meterStop: s.meterStop,
-        chargingCurve: s.chargingCurve
-      })),
-      connectors: simulatorState.connectors.map(c => ({
-        id: c.id,
-        site: c.site,
-        status: c.status,
-        availability: c.availability,
-        power: c.power,
-        current: c.current,
-        voltage: c.voltage,
-        errorCode: c.errorCode,
-        lastUpdate: c.lastUpdate
-      }))
-    })
-  } catch (error) {
-    logger.error('Error getting simulator status:', error.message)
-    res.status(500).json({ error: 'Internal server error', message: error.message })
-  }
-})
+// Simulator endpoints removed - system now uses real OCPP connections
 
-app.post('/api/simulator/start', (req, res) => {
-  try {
-    startSimulator()
-    res.json({ success: true, message: 'OCPP Simulator started' })
-  } catch (error) {
-    logger.error('Error starting simulator:', error.message)
-    res.status(400).json({ success: false, message: error.message })
-  }
-})
+// Simulator start endpoint removed
 
 app.post('/api/simulator/stop', (req, res) => {
   try {
@@ -1721,37 +2255,76 @@ app.post('/api/simulator/ocpp-version', (req, res) => {
   }
 })
 
-app.get('/api/sessions', (req, res) => {
+app.get('/api/sessions', async (req, res) => {
   try {
     const { status, limit = 50, offset = 0, date } = req.query
     
-    let sessions = [...simulatorState.currentSessions, ...simulatorState.historicalSessions]
+    // Build query based on filters
+    let query = 'SELECT * FROM transactions WHERE 1=1'
+    const params = []
+    let paramCount = 0
     
     if (status) {
-      sessions = sessions.filter(s => s.status === status)
+      paramCount++
+      query += ` AND status = $${paramCount}`
+      params.push(status)
     }
     
-    // Filter by date if provided
     if (date) {
       const targetDate = new Date(date)
       const startOfDay = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate())
       const endOfDay = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate() + 1)
       
-      sessions = sessions.filter(s => {
-        const sessionDate = new Date(s.startTime)
-        return sessionDate >= startOfDay && sessionDate < endOfDay
-      })
+      paramCount++
+      query += ` AND start_time >= $${paramCount}`
+      params.push(startOfDay.toISOString())
+      
+      paramCount++
+      query += ` AND start_time < $${paramCount}`
+      params.push(endOfDay.toISOString())
     }
     
-    // Sort by start time (newest first)
-    sessions.sort((a, b) => new Date(b.startTime) - new Date(a.startTime))
+    // Get total count (without ORDER BY) - create count query before modifying main query
+    const countQuery = query.replace('SELECT * FROM transactions', 'SELECT COUNT(*) FROM transactions')
+    const countResult = await dbManager.query(countQuery, params)
+    const total = parseInt(countResult.rows[0].count)
+    
+    // Add ORDER BY for the main query
+    query += ' ORDER BY start_time DESC'
     
     // Apply pagination
-    const paginatedSessions = sessions.slice(parseInt(offset), parseInt(offset) + parseInt(limit))
+    paramCount++
+    query += ` LIMIT $${paramCount}`
+    params.push(parseInt(limit))
+    
+    paramCount++
+    query += ` OFFSET $${paramCount}`
+    params.push(parseInt(offset))
+    
+    const result = await dbManager.query(query, params)
+    
+    // Transform database rows to API format
+    const sessions = result.rows.map(row => ({
+      id: row.id,
+      transactionId: row.transaction_id,
+      chargerId: row.charger_id,
+      connectorId: row.connector_id,
+      idTag: row.id_tag,
+      startTime: row.start_time,
+      endTime: row.end_time,
+      meterStart: parseFloat(row.meter_start || 0),
+      meterStop: parseFloat(row.meter_stop || 0),
+      currentMeterValue: parseFloat(row.current_meter_value || 0),
+      power: parseFloat(row.power || 0),
+      status: row.status,
+      reason: row.reason,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    }))
     
     res.json({
-      sessions: paginatedSessions,
-      total: sessions.length,
+      sessions: sessions,
+      total: total,
       limit: parseInt(limit),
       offset: parseInt(offset)
     })
@@ -1961,26 +2534,1177 @@ app.post('/api/alerts/:id/acknowledge', (req, res) => {
   }
 })
 
+// Helper function to sanitize state for Socket.IO transmission
+const sanitizeStateForSocket = (state) => {
+  return {
+    connectors: state.connectors || [],
+    currentSessions: state.currentSessions || [],
+    totalPower: state.totalPower || 0,
+    totalRevenue: state.totalRevenue || 0,
+    totalSessions: state.totalSessions || 0,
+    totalEnergy: state.totalEnergy || 0,
+    isRunning: state.isRunning || false,
+    currentHour: state.currentHour || 0,
+    marketPrice: state.marketPrice || 0,
+    renewablePercentage: state.renewablePercentage || 0,
+    alerts: state.alerts || [],
+    analytics: state.analytics || {},
+    pricing: state.pricing || {}
+  }
+}
+
 // Enhanced Socket.IO connection handling
 io.on('connection', (socket) => {
-  logger.info('Client connected:', socket.id)
+  logger.info(`🔌 Client connected: ${socket.id}`)
   
-  // Send initial state
+  // Send initial state (sanitized to avoid circular references)
   socket.emit('simulator-update', {
-    state: simulatorState,
+    state: sanitizeStateForSocket(simulatorState),
     timestamp: now()
   })
   
   socket.on('disconnect', () => {
-    logger.info('Client disconnected:', socket.id)
+    logger.info(`🔌 Client disconnected: ${socket.id}`)
   })
   
   socket.on('request-status', () => {
     socket.emit('simulator-update', {
-      state: simulatorState,
+      state: sanitizeStateForSocket(simulatorState),
       timestamp: now()
     })
   })
+})
+
+// Sites API endpoints
+app.get('/api/sites', async (req, res) => {
+  try {
+    const { status, operator, limit = 50, offset = 0 } = req.query
+
+    // Get OCPP chargers from database
+    const chargers = await dbManager.query('SELECT * FROM chargers ORDER BY id')
+    
+    // Get active sessions to determine real connector status and power
+    const activeSessions = await dbManager.query(
+      'SELECT charger_id, power FROM transactions WHERE status = $1 AND end_time IS NULL',
+      ['Active']
+    )
+    
+    // Map chargers to sites
+    const siteMap = new Map()
+    
+    // Create a site for OCPP chargers
+    const ocppSite = {
+      id: 'ocpp-site',
+      name: 'OCPP Charging Site',
+      address: 'Live OCPP Charging Infrastructure',
+          coordinates: [56.2431, 12.8628],
+          connectors: [],
+          maxPower: 0,
+          status: 'active',
+          utilization: 0,
+          revenue: 0,
+          operator: 'WATTR',
+          usedConnectors: 0,
+          currentPower: 0,
+      features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Real-time Monitoring']
+      }
+
+    // Add each charger as a connector
+    chargers.rows.forEach(charger => {
+      // Check if this charger has an active session and get its power
+      const activeSession = activeSessions.rows.find(session => session.charger_id === charger.id)
+      const hasActiveSession = !!activeSession
+      const currentPower = activeSession ? (activeSession.power || 0) : 0
+      
+      ocppSite.connectors.push({
+        id: charger.id,
+        name: `${charger.vendor} ${charger.model}`,
+        status: hasActiveSession ? 'Charging' : 'Available',
+        power: currentPower,
+        maxPower: 150,
+        chargerId: charger.id,
+        vendor: charger.vendor,
+        model: charger.model,
+        serialNumber: charger.serial_number,
+        firmwareVersion: charger.firmware_version
+      })
+      ocppSite.maxPower += 150
+    })
+    
+    siteMap.set('ocpp-site', ocppSite)
+
+    // Calculate site metrics
+    siteMap.forEach(site => {
+      const chargingConnectors = site.connectors.filter(c => c.status === 'Charging' || c.status === 'Occupied')
+      site.usedConnectors = chargingConnectors.length
+      site.currentPower = chargingConnectors.reduce((sum, c) => sum + parseFloat(c.power || 0), 0).toFixed(2)
+      site.utilization = site.connectors.length > 0 ? Math.round((site.usedConnectors / site.connectors.length) * 100) : 0
+      site.revenue = 0 // OCPP chargers don't have active sessions yet
+    })
+
+    let sites = Array.from(siteMap.values())
+
+    // Show OCPP simulators as a production site
+    console.log('Before filtering, sites:', sites.map(s => ({ id: s.id, name: s.name })))
+    // Keep the OCPP site as a production charging site
+    sites = sites.map(site => {
+      if (site.id === 'ocpp-virtual-site') {
+        return {
+          ...site,
+          id: 'ocpp-site',
+          name: 'OCPP Charging Site',
+          address: 'Live OCPP Charging Infrastructure',
+          features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Real-time Monitoring']
+        }
+      }
+      return site
+    })
+    console.log('After processing, sites:', sites.map(s => ({ id: s.id, name: s.name })))
+
+    // Apply filters
+    if (status && status !== 'all') {
+      sites = sites.filter(site => site.status === status)
+    }
+
+    if (operator && operator !== 'all') {
+      sites = sites.filter(site => site.operator === operator)
+    }
+
+    // Apply pagination
+    const paginatedSites = sites.slice(parseInt(offset), parseInt(offset) + parseInt(limit))
+
+    res.json({
+      sites: paginatedSites,
+      total: sites.length,
+      limit: parseInt(limit),
+      offset: parseInt(offset)
+    })
+  } catch (error) {
+    logger.error('Error getting sites:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// OCPP Security Management API
+app.get('/api/ocpp/security/credentials', (req, res) => {
+  try {
+    const credentials = ocppManager.securityManager.listChargePointCredentials()
+    res.json({
+      success: true,
+      credentials,
+      total: credentials.length
+    })
+  } catch (error) {
+    logger.error('Error getting OCPP credentials:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/security/credentials', (req, res) => {
+  try {
+    const { chargePointId, username, password, securityProfile = 'BasicAuth' } = req.body
+    
+    if (!chargePointId || !username || !password) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId, username, and password are required' 
+      })
+    }
+    
+    ocppManager.securityManager.addChargePointCredentials(chargePointId, username, password, securityProfile)
+    
+    res.json({
+      success: true,
+      message: `Credentials added for charge point ${chargePointId}`,
+      chargePointId,
+      username,
+      securityProfile
+    })
+  } catch (error) {
+    logger.error('Error adding OCPP credentials:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.delete('/api/ocpp/security/credentials/:chargePointId', (req, res) => {
+  try {
+    const { chargePointId } = req.params
+    
+    const removed = ocppManager.securityManager.removeChargePointCredentials(chargePointId)
+    
+    if (removed) {
+      res.json({
+        success: true,
+        message: `Credentials removed for charge point ${chargePointId}`
+      })
+    } else {
+      res.status(404).json({
+        error: 'Not found',
+        message: `No credentials found for charge point ${chargePointId}`
+      })
+    }
+  } catch (error) {
+    logger.error('Error removing OCPP credentials:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.get('/api/ocpp/security/credentials/:chargePointId', (req, res) => {
+  try {
+    const { chargePointId } = req.params
+    
+    const credentials = ocppManager.securityManager.getChargePointCredentials(chargePointId)
+    
+    if (credentials) {
+      res.json({
+        success: true,
+        chargePointId,
+        username: credentials.username,
+        securityProfile: credentials.securityProfile
+        // Don't expose password
+      })
+    } else {
+      res.status(404).json({
+        error: 'Not found',
+        message: `No credentials found for charge point ${chargePointId}`
+      })
+    }
+  } catch (error) {
+    logger.error('Error getting OCPP credentials:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.get('/api/ocpp/security/generate-password', (req, res) => {
+  try {
+    const { length = 16 } = req.query
+    const password = ocppManager.securityManager.generateSecurePassword(parseInt(length))
+    
+    res.json({
+      success: true,
+      password,
+      length: parseInt(length)
+    })
+  } catch (error) {
+    logger.error('Error generating password:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// OCPP Configuration Management API
+app.get('/api/ocpp/configuration', (req, res) => {
+  try {
+    const configurations = ocppManager.configurationManager.getAllConfigurations()
+    res.json({
+      success: true,
+      configurations,
+      total: configurations.length
+    })
+  } catch (error) {
+    logger.error('Error getting configurations:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/configuration', (req, res) => {
+  try {
+    const { chargePointId, key, value } = req.body
+    
+    if (!chargePointId || !key || value === undefined) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId, key, and value are required' 
+      })
+    }
+    
+    const result = ocppManager.configurationManager.setConfiguration(chargePointId, [{ key, value }])
+    
+    res.json({
+      success: true,
+      result,
+      message: `Configuration updated for ${chargePointId}: ${key} = ${value}`
+    })
+  } catch (error) {
+    logger.error('Error setting configuration:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// OCPP Charging Profile Management API
+app.get('/api/ocpp/charging-profiles', (req, res) => {
+  try {
+    const profiles = ocppManager.chargingProfileManager.getAllChargingProfiles()
+    const stats = ocppManager.chargingProfileManager.getChargingProfileStats()
+    
+    res.json({
+      success: true,
+      profiles,
+      stats,
+      total: profiles.length
+    })
+  } catch (error) {
+    logger.error('Error getting charging profiles:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/charging-profiles', (req, res) => {
+  try {
+    const { chargePointId, chargingProfile } = req.body
+    
+    if (!chargePointId || !chargingProfile) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId and chargingProfile are required' 
+      })
+    }
+    
+    const result = ocppManager.chargingProfileManager.setChargingProfile(chargePointId, {
+      id: chargingProfile.id || Date.now(),
+      chargingProfile
+    })
+    
+    res.json({
+      success: true,
+      result,
+      message: `Charging profile set for ${chargePointId}`
+    })
+  } catch (error) {
+    logger.error('Error setting charging profile:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.delete('/api/ocpp/charging-profiles/:id', (req, res) => {
+  try {
+    const { id } = req.params
+    const { chargePointId } = req.body
+    
+    if (!chargePointId) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId is required' 
+      })
+    }
+    
+    const result = ocppManager.chargingProfileManager.clearChargingProfile(chargePointId, { id: parseInt(id) })
+    
+    res.json({
+      success: true,
+      result,
+      message: `Charging profile ${id} cleared for ${chargePointId}`
+    })
+  } catch (error) {
+    logger.error('Error clearing charging profile:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// OCPP Firmware Management API
+app.get('/api/ocpp/firmware/updates', (req, res) => {
+  try {
+    const updates = ocppManager.firmwareManager.getAllFirmwareUpdates()
+    const stats = ocppManager.firmwareManager.getFirmwareStats()
+    
+    res.json({
+      success: true,
+      updates,
+      stats,
+      total: updates.length
+    })
+  } catch (error) {
+    logger.error('Error getting firmware updates:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/firmware/update', (req, res) => {
+  try {
+    const { chargePointId, firmware } = req.body
+    
+    if (!chargePointId || !firmware) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId and firmware are required' 
+      })
+    }
+    
+    const result = ocppManager.firmwareManager.updateFirmware(chargePointId, {
+      requestId: Date.now().toString(),
+      firmware
+    })
+    
+    res.json({
+      success: true,
+      result,
+      message: `Firmware update initiated for ${chargePointId}`
+    })
+  } catch (error) {
+    logger.error('Error updating firmware:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.get('/api/ocpp/firmware/diagnostics', (req, res) => {
+  try {
+    const diagnostics = ocppManager.firmwareManager.getAllDiagnostics()
+    const stats = ocppManager.firmwareManager.getFirmwareStats()
+    
+    res.json({
+      success: true,
+      diagnostics,
+      stats,
+      total: diagnostics.length
+    })
+  } catch (error) {
+    logger.error('Error getting diagnostics:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/firmware/diagnostics', (req, res) => {
+  try {
+    const { chargePointId, startTime, stopTime } = req.body
+    
+    if (!chargePointId) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId is required' 
+      })
+    }
+    
+    const result = ocppManager.firmwareManager.getDiagnostics(chargePointId, {
+      requestId: Date.now().toString(),
+      startTime,
+      stopTime
+    })
+    
+    res.json({
+      success: true,
+      result,
+      message: `Diagnostics collection initiated for ${chargePointId}`
+    })
+  } catch (error) {
+    logger.error('Error getting diagnostics:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// OCPP Certificate Management API
+app.get('/api/ocpp/certificates', (req, res) => {
+  try {
+    const certificates = ocppManager.certificateManager.getAllCertificates()
+    const stats = ocppManager.certificateManager.getCertificateStats()
+    
+    res.json({
+      success: true,
+      certificates,
+      stats,
+      total: certificates.length
+    })
+  } catch (error) {
+    logger.error('Error getting certificates:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/certificates/install', (req, res) => {
+  try {
+    const { chargePointId, certificateType, certificate } = req.body
+    
+    if (!chargePointId || !certificateType || !certificate) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId, certificateType, and certificate are required' 
+      })
+    }
+    
+    const result = ocppManager.certificateManager.installCertificate(chargePointId, certificateType, certificate)
+    
+    res.json({
+      success: true,
+      result,
+      message: `Certificate installed for ${chargePointId}`
+    })
+  } catch (error) {
+    logger.error('Error installing certificate:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.get('/api/ocpp/certificates/:chargePointId', (req, res) => {
+  try {
+    const { chargePointId } = req.params
+    const certificates = ocppManager.certificateManager.getCertificatesForChargePoint(chargePointId)
+    
+    res.json({
+      success: true,
+      chargePointId,
+      certificates,
+      total: certificates.length
+    })
+  } catch (error) {
+    logger.error('Error getting certificates for charge point:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.delete('/api/ocpp/certificates/:certificateId', (req, res) => {
+  try {
+    const { certificateId } = req.params
+    const { chargePointId } = req.body
+    
+    if (!chargePointId) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId is required' 
+      })
+    }
+    
+    const result = ocppManager.certificateManager.deleteCertificate(chargePointId, [
+      { certificateHash: certificateId, certificateType: 'Client' }
+    ])
+    
+    res.json({
+      success: true,
+      result,
+      message: `Certificate ${certificateId} deleted for ${chargePointId}`
+    })
+  } catch (error) {
+    logger.error('Error deleting certificate:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/certificates/generate-client', (req, res) => {
+  try {
+    const { chargePointId } = req.body
+    
+    if (!chargePointId) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId is required' 
+      })
+    }
+    
+    const result = ocppManager.certificateManager.generateClientCertificate(chargePointId)
+    
+    res.json({
+      success: true,
+      certificate: result.certificate,
+      privateKey: result.privateKey,
+      message: `Client certificate generated for ${chargePointId}`
+    })
+  } catch (error) {
+    logger.error('Error generating client certificate:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/certificates/generate-server', (req, res) => {
+  try {
+    const result = ocppManager.certificateManager.generateServerCertificate()
+    
+    res.json({
+      success: true,
+      certificate: result.certificate,
+      privateKey: result.privateKey,
+      message: 'Server certificate generated successfully'
+    })
+  } catch (error) {
+    logger.error('Error generating server certificate:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.get('/api/ocpp/certificates/export/:certificateId', (req, res) => {
+  try {
+    const { certificateId } = req.params
+    const { format = 'PEM' } = req.query
+    
+    const certificate = ocppManager.certificateManager.exportCertificate(certificateId, format)
+    
+    res.setHeader('Content-Type', format === 'PEM' ? 'application/x-pem-file' : 'application/x-x509-ca-cert')
+    res.setHeader('Content-Disposition', `attachment; filename="certificate-${certificateId}.${format.toLowerCase()}"`)
+    res.send(certificate)
+  } catch (error) {
+    logger.error('Error exporting certificate:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// OCPP Reservation Management API
+app.get('/api/ocpp/reservations', (req, res) => {
+  try {
+    const reservations = ocppManager.reservationManager.getAllReservations()
+    const stats = ocppManager.reservationManager.getReservationStats()
+    
+    res.json({
+      success: true,
+      reservations,
+      stats,
+      total: reservations.length
+    })
+  } catch (error) {
+    logger.error('Error getting reservations:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/reservations', (req, res) => {
+  try {
+    const { chargePointId, connectorId, expiryDate, idTag, parentIdTag, reservationId } = req.body
+    
+    if (!chargePointId || !connectorId || !expiryDate || !idTag) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId, connectorId, expiryDate, and idTag are required' 
+      })
+    }
+    
+    const result = ocppManager.reservationManager.reserveNow(chargePointId, {
+      connectorId,
+      expiryDate,
+      idTag,
+      parentIdTag,
+      reservationId
+    })
+    
+    res.json({
+      success: true,
+      result,
+      message: `Reservation created for ${chargePointId} connector ${connectorId}`
+    })
+  } catch (error) {
+    logger.error('Error creating reservation:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.get('/api/ocpp/reservations/:chargePointId', (req, res) => {
+  try {
+    const { chargePointId } = req.params
+    const { connectorId } = req.query
+    
+    const result = ocppManager.reservationManager.getReservations(
+      chargePointId, 
+      connectorId ? parseInt(connectorId) : null
+    )
+    
+    res.json({
+      success: true,
+      chargePointId,
+      connectorId: connectorId ? parseInt(connectorId) : null,
+      ...result
+    })
+  } catch (error) {
+    logger.error('Error getting reservations for charge point:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.delete('/api/ocpp/reservations/:reservationId', (req, res) => {
+  try {
+    const { reservationId } = req.params
+    const { chargePointId } = req.body
+    
+    if (!chargePointId) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId is required' 
+      })
+    }
+    
+    const result = ocppManager.reservationManager.cancelReservation(chargePointId, parseInt(reservationId))
+    
+    res.json({
+      success: true,
+      result,
+      message: `Reservation ${reservationId} cancelled for ${chargePointId}`
+    })
+  } catch (error) {
+    logger.error('Error cancelling reservation:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.get('/api/ocpp/reservations/:chargePointId/availability', (req, res) => {
+  try {
+    const { chargePointId } = req.params
+    const { connectorId, date, duration = 60 } = req.query
+    
+    if (!connectorId || !date) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'connectorId and date are required' 
+      })
+    }
+    
+    const availableSlots = ocppManager.reservationManager.getAvailableTimeSlots(
+      chargePointId,
+      parseInt(connectorId),
+      date,
+      parseInt(duration)
+    )
+    
+    res.json({
+      success: true,
+      chargePointId,
+      connectorId: parseInt(connectorId),
+      date,
+      duration: parseInt(duration),
+      availableSlots,
+      total: availableSlots.length
+    })
+  } catch (error) {
+    logger.error('Error getting availability:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/reservations/time-slot', (req, res) => {
+  try {
+    const { chargePointId, connectorId, startTime, endTime, idTag, parentIdTag } = req.body
+    
+    if (!chargePointId || !connectorId || !startTime || !endTime || !idTag) {
+      return res.status(400).json({ 
+        error: 'Missing required fields', 
+        message: 'chargePointId, connectorId, startTime, endTime, and idTag are required' 
+      })
+    }
+    
+    const reservation = ocppManager.reservationManager.createTimeSlotReservation(
+      chargePointId,
+      parseInt(connectorId),
+      startTime,
+      endTime,
+      idTag,
+      parentIdTag
+    )
+    
+    res.json({
+      success: true,
+      reservation,
+      message: `Time slot reservation created for ${chargePointId} connector ${connectorId}`
+    })
+  } catch (error) {
+    logger.error('Error creating time slot reservation:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.put('/api/ocpp/reservations/:reservationId', (req, res) => {
+  try {
+    const { reservationId } = req.params
+    const updates = req.body
+    
+    const reservation = ocppManager.reservationManager.updateReservation(parseInt(reservationId), updates)
+    
+    res.json({
+      success: true,
+      reservation,
+      message: `Reservation ${reservationId} updated successfully`
+    })
+  } catch (error) {
+    logger.error('Error updating reservation:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/ocpp/reservations/cleanup', (req, res) => {
+  try {
+    const cleanedCount = ocppManager.reservationManager.cleanupExpiredReservations()
+    
+    res.json({
+      success: true,
+      cleanedCount,
+      message: `Cleaned up ${cleanedCount} expired reservations`
+    })
+  } catch (error) {
+    logger.error('Error cleaning up reservations:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.get('/api/sites/:id', async (req, res) => {
+  try {
+    const { id } = req.params
+    
+    // For the OCPP site, return the same data as the main sites endpoint
+    if (id === 'ocpp-site') {
+      // Get OCPP chargers from database
+      const chargers = await dbManager.query('SELECT * FROM chargers ORDER BY id')
+      
+      // Get active sessions to determine real connector status and power
+      const activeSessions = await dbManager.query(
+        'SELECT charger_id, power FROM transactions WHERE status = $1 AND end_time IS NULL',
+        ['Active']
+      )
+      
+      // Create OCPP site
+      const ocppSite = {
+        id: 'ocpp-site',
+        name: 'OCPP Charging Site',
+        address: 'Live OCPP Charging Infrastructure',
+        coordinates: [56.2431, 12.8628],
+        connectors: [],
+        maxPower: 0,
+        status: 'active',
+        utilization: 0,
+        revenue: 0,
+        operator: 'WATTR',
+        usedConnectors: 0,
+        currentPower: 0,
+        features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Real-time Monitoring']
+      }
+      
+      // Add each charger as a connector
+      chargers.rows.forEach(charger => {
+        // Check if this charger has an active session and get its power
+        const activeSession = activeSessions.rows.find(session => session.charger_id === charger.id)
+        const currentPower = activeSession ? parseFloat(activeSession.power) || 0 : 0
+        
+        ocppSite.connectors.push({
+          id: charger.id,
+          name: `${charger.vendor} ${charger.model}`,
+          status: activeSession ? 'Charging' : 'Available',
+          power: currentPower.toFixed(2),
+          maxPower: 150,
+          chargerId: charger.id,
+          vendor: charger.vendor,
+          model: charger.model,
+          serialNumber: charger.serial_number,
+          firmwareVersion: charger.firmware_version
+        })
+        ocppSite.maxPower += 150
+      })
+      
+      // Calculate metrics
+      const chargingConnectors = ocppSite.connectors.filter(c => c.status === 'Charging')
+      ocppSite.usedConnectors = chargingConnectors.length
+      ocppSite.currentPower = chargingConnectors.reduce((sum, c) => sum + parseFloat(c.power || 0), 0).toFixed(2)
+      ocppSite.utilization = Math.round((ocppSite.usedConnectors / ocppSite.connectors.length) * 100)
+      
+      res.json({ site: ocppSite })
+    } else {
+      // For other sites, return 404 (demo sites are not supported in detail view)
+      res.status(404).json({ error: 'Site not found' })
+    }
+  } catch (error) {
+    logger.error('Error getting site details:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.get('/api/sites/:id/analytics', (req, res) => {
+  try {
+    const { id } = req.params
+    const { days = 30 } = req.query
+    
+    // Get historical sessions for this site
+    const cutoffDate = new Date()
+    cutoffDate.setDate(cutoffDate.getDate() - parseInt(days))
+    
+    const historicalSessions = (simulatorState.historicalSessions || []).filter(session => {
+      const sessionDate = new Date(session.startTime)
+      return sessionDate >= cutoffDate && (session.status === 'completed' || session.status === 'stopped')
+    })
+
+    // Calculate analytics
+    const totalSessions = historicalSessions.length
+    const totalEnergy = historicalSessions.reduce((sum, s) => sum + (s.totalEnergy || 0), 0)
+    const totalRevenue = totalEnergy * 2.5
+    const averageSessionValue = totalSessions > 0 ? totalRevenue / totalSessions : 0
+    
+    // Calculate daily utilization
+    const dailyUtilization = []
+    for (let i = 0; i < parseInt(days); i++) {
+      const date = new Date()
+      date.setDate(date.getDate() - i)
+      const daySessions = historicalSessions.filter(s => {
+        const sessionDate = new Date(s.startTime)
+        return sessionDate.toDateString() === date.toDateString()
+      })
+      
+      const utilization = daySessions.length > 0 ? (daySessions.length / 6) * 100 : 0
+      dailyUtilization.push({
+        date: date.toISOString().split('T')[0],
+        utilization: Math.round(utilization),
+        sessions: daySessions.length,
+        energy: daySessions.reduce((sum, s) => sum + (s.totalEnergy || 0), 0),
+        revenue: daySessions.reduce((sum, s) => sum + (s.totalEnergy * 2.5), 0)
+      })
+    }
+    
+    res.json({
+      siteId: id,
+      totalSessions,
+      totalEnergy,
+      totalRevenue,
+      averageSessionValue,
+      dailyUtilization: dailyUtilization.reverse(),
+      dateRange: {
+        from: cutoffDate.toISOString(),
+        to: new Date().toISOString()
+      }
+    })
+  } catch (error) {
+    logger.error('Error getting site analytics:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.get('/api/sites/:id/insights', (req, res) => {
+  try {
+    const { id } = req.params
+    
+    // Get current site data
+    const siteMap = new Map()
+    const connectors = simulatorState.connectors || []
+    const currentSessions = simulatorState.currentSessions || []
+
+    connectors.forEach(connector => {
+      const siteName = connector.site
+      if (!siteMap.has(siteName)) {
+        siteMap.set(siteName, {
+          id: siteName.toLowerCase().replace(/\s+/g, '-'),
+          name: siteName,
+          connectors: [],
+          maxPower: 0,
+          utilization: 0
+        })
+      }
+      siteMap.get(siteName).connectors.push(connector)
+    })
+
+    // Find site by ID (convert ID back to site name)
+    let site = null
+    for (const [siteName, siteData] of siteMap.entries()) {
+      if (siteData.id === id) {
+        site = siteData
+        break
+      }
+    }
+    
+    if (!site) {
+      return res.status(404).json({ error: 'Site not found' })
+    }
+
+    // Calculate insights
+    const insights = []
+    const chargingConnectors = site.connectors.filter(c => c.status === 'Charging')
+    const utilization = Math.round((chargingConnectors.length / site.connectors.length) * 100)
+    
+    if (utilization > 90) {
+      insights.push({
+        id: 'high-utilization',
+        type: 'warning',
+        title: 'High Utilization Detected',
+        message: `Site showing ${utilization}% utilization`,
+        suggestion: 'Consider adding more connectors or dynamic pricing',
+        priority: 'high'
+      })
+    }
+    
+    if (utilization < 20) {
+      insights.push({
+        id: 'low-utilization',
+        type: 'info',
+        title: 'Revenue Optimization Opportunity',
+        message: `Site showing ${utilization}% utilization`,
+        suggestion: 'Consider promotional pricing or marketing',
+        priority: 'medium'
+      })
+    }
+    
+    res.json({ insights })
+  } catch (error) {
+    logger.error('Error getting site insights:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// Enhanced Site Management CRUD Operations
+// Create new site
+app.post('/api/sites', (req, res) => {
+  try {
+    const {
+      name,
+      address,
+      coordinates,
+      operator = 'VoltPilot',
+      description,
+      amenities = [],
+      operatingHours = '24/7',
+      contactInfo,
+      pricing,
+      features = [],
+      connectorCount = 4
+    } = req.body
+
+    if (!name || !address) {
+      return res.status(400).json({ success: false, message: 'Name and address are required' })
+    }
+
+    const siteId = name.toLowerCase().replace(/\s+/g, '-')
+    
+    // Check if site already exists
+    const existingSite = simulatorState.connectors.find(c => c.site === name)
+    if (existingSite) {
+      return res.status(409).json({ success: false, message: 'Site already exists' })
+    }
+
+    // Create new connectors for the site
+    const newConnectors = []
+    for (let i = 1; i <= connectorCount; i++) {
+      const connectorId = `${siteId}-${i}`
+      newConnectors.push({
+        id: connectorId,
+        site: name,
+        status: 'Available',
+        availability: 'Operative',
+        power: 0,
+        current: 0,
+        voltage: 0,
+        maxPower: 50,
+        session: null,
+        lastUpdate: now(),
+        errorCode: null,
+        temperature: 25
+      })
+    }
+
+    // Add connectors to simulator state
+    simulatorState.connectors.push(...newConnectors)
+
+    // Create site data
+    const newSite = {
+      id: siteId,
+      name,
+      address,
+      coordinates: coordinates || [56.2431, 12.8628],
+      connectors: newConnectors,
+      maxPower: connectorCount * 50,
+      totalRevenue: 0,
+      totalSessions: 0,
+      utilization: 0,
+      status: 'active',
+      operator,
+      lastUpdate: now(),
+      description: description || `Charging station at ${name}`,
+      amenities,
+      operatingHours,
+      contactInfo: contactInfo || {
+        phone: '+46 123 456 789',
+        email: `support@${siteId}.com`
+      },
+      pricing: pricing || {
+        baseRate: 2.5,
+        currency: 'SEK',
+        unit: 'kWh'
+      },
+      features,
+      maintenance: {
+        lastService: now(),
+        nextService: now() + (30 * 24 * 60 * 60 * 1000),
+        status: 'operational'
+      }
+    }
+
+    logger.info(`New site created: ${name} with ${connectorCount} connectors`)
+    
+    res.status(201).json({
+      success: true,
+      site: newSite,
+      message: `Site ${name} created successfully with ${connectorCount} connectors`
+    })
+  } catch (error) {
+    logger.error('Error creating site:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+// Update site
+app.put('/api/sites/:id', (req, res) => {
+  try {
+    const { id } = req.params
+    const updates = req.body
+
+    // Find site by ID
+    const siteConnectors = simulatorState.connectors.filter(c => c.site.toLowerCase().replace(/\s+/g, '-') === id)
+    
+    if (siteConnectors.length === 0) {
+      return res.status(404).json({ success: false, message: 'Site not found' })
+    }
+
+    const siteName = siteConnectors[0].site
+
+    // Update site information (this would typically be stored in a database)
+    // For now, we'll update the connector data
+    if (updates.status) {
+      siteConnectors.forEach(connector => {
+        if (updates.status === 'maintenance') {
+          connector.status = 'Unavailable'
+          connector.availability = 'Inoperative'
+        } else if (updates.status === 'active') {
+          connector.status = 'Available'
+          connector.availability = 'Operative'
+        }
+        connector.lastUpdate = now()
+      })
+    }
+
+    logger.info(`Site ${siteName} updated`)
+    
+    res.json({
+      success: true,
+      message: `Site ${siteName} updated successfully`
+    })
+  } catch (error) {
+    logger.error('Error updating site:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+// Delete site
+app.delete('/api/sites/:id', (req, res) => {
+  try {
+    const { id } = req.params
+
+    // Find site by ID
+    const siteConnectors = simulatorState.connectors.filter(c => c.site.toLowerCase().replace(/\s+/g, '-') === id)
+    
+    if (siteConnectors.length === 0) {
+      return res.status(404).json({ success: false, message: 'Site not found' })
+    }
+
+    const siteName = siteConnectors[0].site
+
+    // Check if any connectors are currently in use
+    const activeSessions = simulatorState.currentSessions.filter(session => 
+      siteConnectors.some(connector => connector.id === session.connectorId)
+    )
+
+    if (activeSessions.length > 0) {
+      return res.status(409).json({ 
+        success: false, 
+        message: `Cannot delete site with active charging sessions (${activeSessions.length} active)`
+      })
+    }
+
+    // Remove connectors from simulator state
+    simulatorState.connectors = simulatorState.connectors.filter(c => c.site !== siteName)
+
+    logger.info(`Site ${siteName} deleted with ${siteConnectors.length} connectors`)
+    
+    res.json({
+      success: true,
+      message: `Site ${siteName} deleted successfully`
+    })
+  } catch (error) {
+    logger.error('Error deleting site:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
 })
 
 // Enhanced SSE endpoint for backward compatibility
@@ -1994,11 +3718,9 @@ app.get('/api/stream', (req, res) => {
     res.write(`event: ping\ndata: ${JSON.stringify({ 
       ok: true, 
       ts: Date.now(),
-      simulatorRunning: simulatorState.isRunning,
-      simulatorPaused: simulatorState.isPaused,
-      activeSessions: (simulatorState.currentSessions || []).length,
-      ocppVersion: simulatorState.ocppVersion,
-      systemStatus: simulatorState.systemStatus
+      ocppConnections: ocppSystemState.connections,
+      activeSessions: ocppSystemState.activeSessions,
+      systemStatus: 'active'
     })}\n\n`)
   }
   
@@ -2061,31 +3783,291 @@ app.get('/api/dashboard/realtime', (req, res) => {
 app.get('/health', (_req, res) => res.send('ok'))
 app.get('/healthz', (_req, res) => res.send('ok'))
 
-// Test CORS endpoint
-app.get('/test-cors', (req, res) => {
-  console.log('Test CORS endpoint called from origin:', req.headers.origin);
-  res.json({ message: 'CORS test', origin: req.headers.origin });
-});
+// Authentication endpoints
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const { username, password } = req.body
+    
+    // Simple authentication (in production, use proper user database)
+    if (username === 'admin' && password === 'admin123') {
+      const token = AuthMiddleware.generateToken({ 
+        id: 1, 
+        username: 'admin', 
+        role: 'admin' 
+      })
+      
+      res.json({
+        success: true,
+        token,
+        user: { id: 1, username: 'admin', role: 'admin' }
+      })
+    } else {
+      res.status(401).json({
+        success: false,
+        message: 'Invalid credentials'
+      })
+    }
+  } catch (error) {
+    logger.error('Login error:', error.message)
+    res.status(500).json({ success: false, message: 'Login failed' })
+  }
+})
+
+app.get('/api/auth/verify', AuthMiddleware.authenticate, (req, res) => {
+  res.json({
+    success: true,
+    user: req.user
+  })
+})
+
+// VDV 463 Charging Management System API endpoint
+app.get('/api/vdv463/charging-requests', (req, res) => {
+  try {
+    // Simulate charging requests
+    const chargingRequests = [
+      {
+        id: 'CR_001',
+        vehicleId: 'V001',
+        priority: 'high',
+        requestedPower: 150,
+        requestedDuration: 120,
+        status: 'pending',
+        timestamp: new Date().toISOString(),
+        location: 'OCPP Charging Site',
+        estimatedCost: 45.50
+      },
+      {
+        id: 'CR_002',
+        vehicleId: 'V002',
+        priority: 'medium',
+        requestedPower: 100,
+        requestedDuration: 90,
+        status: 'approved',
+        timestamp: new Date(Date.now() - 300000).toISOString(),
+        location: 'OCPP Charging Site',
+        estimatedCost: 32.75
+      },
+      {
+        id: 'CR_003',
+        vehicleId: 'V003',
+        priority: 'low',
+        requestedPower: 75,
+        requestedDuration: 60,
+        status: 'rejected',
+        timestamp: new Date(Date.now() - 600000).toISOString(),
+        location: 'OCPP Charging Site',
+        estimatedCost: 18.25
+      }
+    ]
+    
+    res.json({
+      success: true,
+      requests: chargingRequests,
+      total: chargingRequests.length
+    })
+  } catch (error) {
+    logger.error('VDV 463: Error fetching charging requests:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
 
 // Detailed health check endpoint
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'healthy',
-    timestamp: now(),
+    timestamp: new Date().toISOString(),
     uptime: process.uptime(),
     version: '3.6.49',
-    simulator: {
-      running: simulatorState.isRunning,
-      paused: simulatorState.isPaused,
-      activeSessions: simulatorState.currentSessions.length,
-      totalSessions: simulatorState.totalSessions
+    ocppSystem: {
+      connections: ocppSystemState.connections,
+      activeSessions: ocppSystemState.activeSessions
     },
     aiServices: {
+      analyticsEngine: analyticsEngine ? 'active' : 'inactive',
       loadBalancer: loadBalancer ? 'active' : 'inactive',
       pricingEngine: pricingEngine ? 'active' : 'inactive',
       gridIntegration: gridIntegration ? 'active' : 'inactive',
     }
   })
+})
+
+// Advanced Analytics API endpoints
+app.get('/api/analytics', (req, res) => {
+  try {
+    if (!analyticsEngine) {
+      return res.status(503).json({ error: 'Analytics engine not available' })
+    }
+    
+    const analytics = analyticsEngine.getAnalytics()
+    res.json(analytics)
+  } catch (error) {
+    logger.error('Error fetching analytics:', error)
+    res.status(500).json({ error: 'Failed to fetch analytics' })
+  }
+})
+
+app.get('/api/analytics/predictions', (req, res) => {
+  try {
+    if (!analyticsEngine) {
+      return res.status(503).json({ error: 'Analytics engine not available' })
+    }
+    
+    const predictions = analyticsEngine.getAnalyticsByType('predictions')
+    res.json(predictions)
+  } catch (error) {
+    logger.error('Error fetching predictions:', error)
+    res.status(500).json({ error: 'Failed to fetch predictions' })
+  }
+})
+
+app.get('/api/analytics/insights', (req, res) => {
+  try {
+    if (!analyticsEngine) {
+      return res.status(503).json({ error: 'Analytics engine not available' })
+    }
+    
+    const insights = analyticsEngine.getAnalyticsByType('insights')
+    res.json(insights)
+  } catch (error) {
+    logger.error('Error fetching insights:', error)
+    res.status(500).json({ error: 'Failed to fetch insights' })
+  }
+})
+
+// Load Balancer API endpoints
+app.get('/api/load-balancer/status', (req, res) => {
+  try {
+    if (!loadBalancer) {
+      return res.status(503).json({ error: 'Load balancer not available' })
+    }
+    
+    const status = loadBalancer.getStatus()
+    res.json(status)
+  } catch (error) {
+    logger.error('Error fetching load balancer status:', error)
+    res.status(500).json({ error: 'Failed to fetch load balancer status' })
+  }
+})
+
+app.get('/api/load-balancer/recommendations', (req, res) => {
+  try {
+    if (!loadBalancer) {
+      return res.status(503).json({ error: 'Load balancer not available' })
+    }
+    
+    const recommendations = loadBalancer.getRecommendations()
+    res.json(recommendations)
+  } catch (error) {
+    logger.error('Error fetching load balancer recommendations:', error)
+    res.status(500).json({ error: 'Failed to fetch recommendations' })
+  }
+})
+
+// Smart Pricing API endpoints
+app.get('/api/pricing/current', (req, res) => {
+  try {
+    if (!pricingEngine) {
+      return res.status(503).json({ error: 'Pricing engine not available' })
+    }
+    
+    const currentPricing = pricingEngine.getCurrentPricing()
+    res.json(currentPricing)
+  } catch (error) {
+    logger.error('Error fetching current pricing:', error)
+    res.status(500).json({ error: 'Failed to fetch current pricing' })
+  }
+})
+
+app.get('/api/pricing/history', (req, res) => {
+  try {
+    if (!pricingEngine) {
+      return res.status(503).json({ error: 'Pricing engine not available' })
+    }
+    
+    const limit = parseInt(req.query.limit) || 100
+    const history = pricingEngine.getPricingHistory(limit)
+    res.json(history)
+  } catch (error) {
+    logger.error('Error fetching pricing history:', error)
+    res.status(500).json({ error: 'Failed to fetch pricing history' })
+  }
+})
+
+app.get('/api/pricing/analytics', (req, res) => {
+  try {
+    if (!pricingEngine) {
+      return res.status(503).json({ error: 'Pricing engine not available' })
+    }
+    
+    const analytics = pricingEngine.getPricingAnalytics()
+    res.json(analytics)
+  } catch (error) {
+    logger.error('Error fetching pricing analytics:', error)
+    res.status(500).json({ error: 'Failed to fetch pricing analytics' })
+  }
+})
+
+// Grid Integration API endpoints
+app.get('/api/grid/status', (req, res) => {
+  try {
+    if (!gridIntegration) {
+      return res.status(503).json({ error: 'Grid integration service not available' })
+    }
+    
+    const status = gridIntegration.getGridStatus()
+    res.json(status)
+  } catch (error) {
+    logger.error('Error fetching grid status:', error)
+    res.status(500).json({ error: 'Failed to fetch grid status' })
+  }
+})
+
+app.get('/api/grid/renewable-forecast', (req, res) => {
+  try {
+    if (!gridIntegration) {
+      return res.status(503).json({ error: 'Grid integration service not available' })
+    }
+    
+    const hours = parseInt(req.query.hours) || 24
+    const forecast = gridIntegration.getRenewableForecast(hours)
+    res.json(forecast)
+  } catch (error) {
+    logger.error('Error fetching renewable forecast:', error)
+    res.status(500).json({ error: 'Failed to fetch renewable forecast' })
+  }
+})
+
+app.get('/api/grid/carbon-footprint', (req, res) => {
+  try {
+    if (!gridIntegration) {
+      return res.status(503).json({ error: 'Grid integration service not available' })
+    }
+    
+    const carbonFootprint = gridIntegration.getCarbonFootprint()
+    res.json(carbonFootprint)
+  } catch (error) {
+    logger.error('Error fetching carbon footprint:', error)
+    res.status(500).json({ error: 'Failed to fetch carbon footprint' })
+  }
+})
+
+// Cleanup endpoint for active sessions
+app.post('/api/cleanup-sessions', async (req, res) => {
+  try {
+    const result = await dbManager.query(
+      'UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE status = $3 AND end_time IS NULL',
+      ['Completed', 'Cleanup', 'Active']
+    )
+    res.json({ 
+      message: 'Sessions cleaned up successfully', 
+      updatedCount: result.rowCount,
+      timestamp: new Date().toISOString()
+    })
+  } catch (error) {
+    console.error('❌ Error cleaning up sessions:', error)
+    res.status(500).json({ error: 'Failed to cleanup sessions' })
+  }
 })
 
 // AI Services API Endpoints
@@ -2172,6 +4154,836 @@ app.get('/api/ai/pricing/recommendations/:userId', (req, res) => {
   const { userId } = req.params
   const recommendations = pricingEngine.getPricingRecommendations(userId)
   res.json({ userId, recommendations })
+})
+
+// Enhanced Dynamic Pricing Engine with Demand-Based Optimization
+class DynamicPricingEngine {
+  constructor() {
+    this.basePrice = 2.5 // SEK per kWh
+    this.demandMultiplier = 1.0
+    this.timeMultiplier = 1.0
+    this.weatherMultiplier = 1.0
+    this.gridMultiplier = 1.0
+    this.pricingHistory = []
+    this.demandThresholds = {
+      low: 0.3,    // < 30% utilization
+      medium: 0.7, // 30-70% utilization
+      high: 0.9    // > 70% utilization
+    }
+    this.timeZones = {
+      offPeak: [0, 1, 2, 3, 4, 5, 6, 7, 22, 23], // Night hours
+      peak: [8, 9, 10, 11, 17, 18, 19, 20, 21],   // Rush hours
+      standard: [12, 13, 14, 15, 16]              // Day hours
+    }
+  }
+
+  calculateDynamicPrice(siteId, connectorId) {
+    const now = new Date()
+    const hour = now.getHours()
+    const utilization = this.getSiteUtilization(siteId)
+    const gridLoad = this.getGridLoad()
+    const weatherImpact = this.getWeatherImpact()
+    
+    // Base pricing calculation
+    let price = this.basePrice
+    
+    // Time-based pricing
+    if (this.timeZones.offPeak.includes(hour)) {
+      this.timeMultiplier = 0.8 // 20% discount for off-peak
+    } else if (this.timeZones.peak.includes(hour)) {
+      this.timeMultiplier = 1.3 // 30% premium for peak hours
+    } else {
+      this.timeMultiplier = 1.0 // Standard pricing
+    }
+    
+    // Demand-based pricing
+    if (utilization < this.demandThresholds.low) {
+      this.demandMultiplier = 0.9 // 10% discount for low demand
+    } else if (utilization > this.demandThresholds.high) {
+      this.demandMultiplier = 1.4 // 40% premium for high demand
+    } else {
+      this.demandMultiplier = 1.0 // Standard pricing
+    }
+    
+    // Grid load pricing
+    if (gridLoad > 0.8) {
+      this.gridMultiplier = 1.2 // 20% premium during high grid load
+    } else if (gridLoad < 0.3) {
+      this.gridMultiplier = 0.9 // 10% discount during low grid load
+    } else {
+      this.gridMultiplier = 1.0
+    }
+    
+    // Weather impact (simulated)
+    this.weatherMultiplier = weatherImpact
+    
+    // Calculate final price
+    const finalPrice = price * this.timeMultiplier * this.demandMultiplier * this.gridMultiplier * this.weatherMultiplier
+    
+    // Store pricing history
+    this.pricingHistory.push({
+      timestamp: now,
+      siteId,
+      connectorId,
+      basePrice: price,
+      finalPrice,
+      utilization,
+      timeMultiplier: this.timeMultiplier,
+      demandMultiplier: this.demandMultiplier,
+      gridMultiplier: this.gridMultiplier,
+      weatherMultiplier: this.weatherMultiplier
+    })
+    
+    // Keep only last 1000 pricing records
+    if (this.pricingHistory.length > 1000) {
+      this.pricingHistory = this.pricingHistory.slice(-1000)
+    }
+    
+    return {
+      basePrice: price,
+      finalPrice: Math.round(finalPrice * 100) / 100,
+      breakdown: {
+        timeMultiplier: this.timeMultiplier,
+        demandMultiplier: this.demandMultiplier,
+        gridMultiplier: this.gridMultiplier,
+        weatherMultiplier: this.weatherMultiplier
+      },
+      utilization,
+      hour,
+      timestamp: now
+    }
+  }
+
+  getSiteUtilization(siteId) {
+    const siteConnectors = simulatorState.connectors.filter(c => c.site.toLowerCase().replace(/\s+/g, '-') === siteId)
+    if (siteConnectors.length === 0) return 0
+    
+    const chargingConnectors = siteConnectors.filter(c => c.status === 'Charging').length
+    return chargingConnectors / siteConnectors.length
+  }
+
+  getGridLoad() {
+    // Simulate grid load based on total power consumption
+    const totalPower = 0 // No simulator sessions
+    const maxCapacity = (simulatorState.connectors || []).length * 50 // Assuming 50kW per connector
+    return Math.min(totalPower / maxCapacity, 1.0)
+  }
+
+  getWeatherImpact() {
+    // Simulate weather impact on renewable energy availability
+    const renewablePercentage = simulatorState.renewablePercentage || 0
+    if (renewablePercentage > 80) {
+      return 0.95 // 5% discount for high renewable energy
+    } else if (renewablePercentage < 30) {
+      return 1.1 // 10% premium for low renewable energy
+    }
+    return 1.0
+  }
+
+  getPricingRecommendations(siteId) {
+    const utilization = this.getSiteUtilization(siteId)
+    const recommendations = []
+    
+    if (utilization < 0.3) {
+      recommendations.push({
+        type: 'demand_stimulation',
+        message: 'Low utilization detected. Consider promotional pricing.',
+        suggestedDiscount: 0.15,
+        priority: 'medium'
+      })
+    } else if (utilization > 0.8) {
+      recommendations.push({
+        type: 'demand_management',
+        message: 'High utilization detected. Consider dynamic pricing to manage demand.',
+        suggestedPremium: 0.25,
+        priority: 'high'
+      })
+    }
+    
+    const now = new Date()
+    const hour = now.getHours()
+    
+    if (this.timeZones.peak.includes(hour)) {
+      recommendations.push({
+        type: 'time_optimization',
+        message: 'Peak hours detected. Consider implementing time-of-use pricing.',
+        suggestedPremium: 0.3,
+        priority: 'high'
+      })
+    }
+    
+    return recommendations
+  }
+
+  getPricingAnalytics(days = 7) {
+    const cutoff = Date.now() - (days * 24 * 60 * 60 * 1000)
+    const recentPricing = this.pricingHistory.filter(p => p.timestamp.getTime() > cutoff)
+    
+    if (recentPricing.length === 0) {
+      return {
+        totalRecords: 0,
+        averagePrice: this.basePrice,
+        priceRange: { min: this.basePrice, max: this.basePrice },
+        utilizationTrend: [],
+        revenueImpact: 0
+      }
+    }
+    
+    const prices = recentPricing.map(p => p.finalPrice)
+    const averagePrice = prices.reduce((sum, p) => sum + p, 0) / prices.length
+    
+    return {
+      totalRecords: recentPricing.length,
+      averagePrice: Math.round(averagePrice * 100) / 100,
+      priceRange: {
+        min: Math.min(...prices),
+        max: Math.max(...prices)
+      },
+      utilizationTrend: recentPricing.map(p => ({
+        timestamp: p.timestamp,
+        utilization: p.utilization,
+        price: p.finalPrice
+      })),
+      revenueImpact: this.calculateRevenueImpact(recentPricing)
+    }
+  }
+
+  calculateRevenueImpact(pricingData) {
+    const baseRevenue = pricingData.reduce((sum, p) => sum + (p.basePrice * 10), 0) // Assume 10kWh per session
+    const dynamicRevenue = pricingData.reduce((sum, p) => sum + (p.finalPrice * 10), 0)
+    return Math.round(((dynamicRevenue - baseRevenue) / baseRevenue) * 100 * 100) / 100 // Percentage with 2 decimals
+  }
+}
+
+// Initialize dynamic pricing engine
+const dynamicPricingEngine = new DynamicPricingEngine()
+
+// Dynamic Pricing API endpoints
+app.get('/api/pricing/dynamic/:siteId', (req, res) => {
+  try {
+    const { siteId } = req.params
+    const { connectorId } = req.query
+    
+    const pricing = dynamicPricingEngine.calculateDynamicPrice(siteId, connectorId)
+    
+    res.json({
+      success: true,
+      pricing,
+      siteId,
+      connectorId
+    })
+  } catch (error) {
+    logger.error('Error calculating dynamic pricing:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.get('/api/pricing/recommendations/:siteId', (req, res) => {
+  try {
+    const { siteId } = req.params
+    const recommendations = dynamicPricingEngine.getPricingRecommendations(siteId)
+    
+    res.json({
+      success: true,
+      recommendations,
+      siteId
+    })
+  } catch (error) {
+    logger.error('Error getting pricing recommendations:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.get('/api/pricing/analytics', (req, res) => {
+  try {
+    const { days = 7 } = req.query
+    const analytics = dynamicPricingEngine.getPricingAnalytics(parseInt(days))
+    
+    res.json({
+      success: true,
+      analytics,
+      period: `${days} days`
+    })
+  } catch (error) {
+    logger.error('Error getting pricing analytics:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.post('/api/pricing/configure', (req, res) => {
+  try {
+    const { 
+      basePrice, 
+      demandThresholds, 
+      timeZones,
+      multipliers 
+    } = req.body
+    
+    if (basePrice !== undefined) {
+      dynamicPricingEngine.basePrice = basePrice
+    }
+    
+    if (demandThresholds) {
+      dynamicPricingEngine.demandThresholds = { ...dynamicPricingEngine.demandThresholds, ...demandThresholds }
+    }
+    
+    if (timeZones) {
+      dynamicPricingEngine.timeZones = { ...dynamicPricingEngine.timeZones, ...timeZones }
+    }
+    
+    res.json({
+      success: true,
+      message: 'Pricing configuration updated',
+      config: {
+        basePrice: dynamicPricingEngine.basePrice,
+        demandThresholds: dynamicPricingEngine.demandThresholds,
+        timeZones: dynamicPricingEngine.timeZones
+      }
+    })
+  } catch (error) {
+    logger.error('Error configuring pricing:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+// Bulk Operations for Site Management
+app.post('/api/sites/bulk/update', (req, res) => {
+  try {
+    const { siteIds, updates } = req.body
+    
+    if (!siteIds || !Array.isArray(siteIds) || siteIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'Site IDs array is required' })
+    }
+    
+    if (!updates || Object.keys(updates).length === 0) {
+      return res.status(400).json({ success: false, message: 'Updates object is required' })
+    }
+    
+    const results = []
+    const errors = []
+    
+    siteIds.forEach(siteId => {
+      try {
+        // Find site by ID
+        const siteConnectors = simulatorState.connectors.filter(c => c.site.toLowerCase().replace(/\s+/g, '-') === siteId)
+        
+        if (siteConnectors.length === 0) {
+          errors.push({ siteId, error: 'Site not found' })
+          return
+        }
+        
+        const siteName = siteConnectors[0].site
+        
+        // Apply updates
+        if (updates.status) {
+          siteConnectors.forEach(connector => {
+            if (updates.status === 'maintenance') {
+              connector.status = 'Unavailable'
+              connector.availability = 'Inoperative'
+            } else if (updates.status === 'active') {
+              connector.status = 'Available'
+              connector.availability = 'Operative'
+            }
+            connector.lastUpdate = now()
+          })
+        }
+        
+        results.push({ siteId, siteName, status: 'updated' })
+      } catch (error) {
+        errors.push({ siteId, error: error.message })
+      }
+    })
+    
+    logger.info(`Bulk update completed: ${results.length} successful, ${errors.length} errors`)
+    
+    res.json({
+      success: true,
+      message: `Bulk update completed: ${results.length} successful, ${errors.length} errors`,
+      results,
+      errors,
+      totalProcessed: siteIds.length
+    })
+  } catch (error) {
+    logger.error('Error in bulk site update:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.post('/api/sites/bulk/delete', (req, res) => {
+  try {
+    const { siteIds, force = false } = req.body
+    
+    if (!siteIds || !Array.isArray(siteIds) || siteIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'Site IDs array is required' })
+    }
+    
+    const results = []
+    const errors = []
+    
+    siteIds.forEach(siteId => {
+      try {
+        // Find site by ID
+        const siteConnectors = simulatorState.connectors.filter(c => c.site.toLowerCase().replace(/\s+/g, '-') === siteId)
+        
+        if (siteConnectors.length === 0) {
+          errors.push({ siteId, error: 'Site not found' })
+          return
+        }
+        
+        const siteName = siteConnectors[0].site
+        
+        // Check for active sessions unless force is true
+        if (!force) {
+          const activeSessions = simulatorState.currentSessions.filter(session => 
+            siteConnectors.some(connector => connector.id === session.connectorId)
+          )
+          
+          if (activeSessions.length > 0) {
+            errors.push({ 
+              siteId, 
+              error: `Cannot delete site with active charging sessions (${activeSessions.length} active). Use force=true to override.`
+            })
+            return
+          }
+        }
+        
+        // Remove connectors from simulator state
+        simulatorState.connectors = simulatorState.connectors.filter(c => c.site !== siteName)
+        
+        results.push({ siteId, siteName, status: 'deleted', connectorsRemoved: siteConnectors.length })
+      } catch (error) {
+        errors.push({ siteId, error: error.message })
+      }
+    })
+    
+    logger.info(`Bulk delete completed: ${results.length} successful, ${errors.length} errors`)
+    
+    res.json({
+      success: true,
+      message: `Bulk delete completed: ${results.length} successful, ${errors.length} errors`,
+      results,
+      errors,
+      totalProcessed: siteIds.length
+    })
+  } catch (error) {
+    logger.error('Error in bulk site delete:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.post('/api/sites/bulk/create', (req, res) => {
+  try {
+    const { sites } = req.body
+    
+    if (!sites || !Array.isArray(sites) || sites.length === 0) {
+      return res.status(400).json({ success: false, message: 'Sites array is required' })
+    }
+    
+    const results = []
+    const errors = []
+    
+    sites.forEach((siteData, index) => {
+      try {
+        const {
+          name,
+          address,
+          coordinates,
+          operator = 'VoltPilot',
+          description,
+          amenities = [],
+          operatingHours = '24/7',
+          contactInfo,
+          pricing,
+          features = [],
+          connectorCount = 4
+        } = siteData
+
+        if (!name || !address) {
+          errors.push({ index, error: 'Name and address are required' })
+          return
+        }
+
+        const siteId = name.toLowerCase().replace(/\s+/g, '-')
+        
+        // Check if site already exists
+        const existingSite = simulatorState.connectors.find(c => c.site === name)
+        if (existingSite) {
+          errors.push({ index, siteId, error: 'Site already exists' })
+          return
+        }
+
+        // Create new connectors for the site
+        const newConnectors = []
+        for (let i = 1; i <= connectorCount; i++) {
+          const connectorId = `${siteId}-${i}`
+          newConnectors.push({
+            id: connectorId,
+            site: name,
+            status: 'Available',
+            availability: 'Operative',
+            power: 0,
+            current: 0,
+            voltage: 0,
+            maxPower: 50,
+            session: null,
+            lastUpdate: now(),
+            errorCode: null,
+            temperature: 25
+          })
+        }
+
+        // Add connectors to simulator state
+        simulatorState.connectors.push(...newConnectors)
+
+        results.push({
+          index,
+          siteId,
+          name,
+          connectorsCreated: connectorCount,
+          status: 'created'
+        })
+      } catch (error) {
+        errors.push({ index, error: error.message })
+      }
+    })
+    
+    logger.info(`Bulk create completed: ${results.length} successful, ${errors.length} errors`)
+    
+    res.json({
+      success: true,
+      message: `Bulk create completed: ${results.length} successful, ${errors.length} errors`,
+      results,
+      errors,
+      totalProcessed: sites.length
+    })
+  } catch (error) {
+    logger.error('Error in bulk site create:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.get('/api/sites/bulk/status', (req, res) => {
+  try {
+    const { siteIds } = req.query
+    
+    if (!siteIds) {
+      return res.status(400).json({ success: false, message: 'Site IDs parameter is required' })
+    }
+    
+    const ids = siteIds.split(',')
+    const statuses = []
+    
+    ids.forEach(siteId => {
+      const siteConnectors = simulatorState.connectors.filter(c => c.site.toLowerCase().replace(/\s+/g, '-') === siteId)
+      
+      if (siteConnectors.length === 0) {
+        statuses.push({ siteId, status: 'not_found' })
+        return
+      }
+      
+      const siteName = siteConnectors[0].site
+      const availableConnectors = siteConnectors.filter(c => c.status === 'Available').length
+      const chargingConnectors = siteConnectors.filter(c => c.status === 'Charging').length
+      const errorConnectors = siteConnectors.filter(c => c.status === 'Unavailable').length
+      
+      // Check for active sessions
+      const activeSessions = simulatorState.currentSessions.filter(session => 
+        siteConnectors.some(connector => connector.id === session.connectorId)
+      )
+      
+      statuses.push({
+        siteId,
+        siteName,
+        totalConnectors: siteConnectors.length,
+        availableConnectors,
+        chargingConnectors,
+        errorConnectors,
+        activeSessions: activeSessions.length,
+        utilization: siteConnectors.length > 0 ? ((siteConnectors.length - availableConnectors) / siteConnectors.length) * 100 : 0,
+        status: errorConnectors > 0 ? 'error' : chargingConnectors > 0 ? 'active' : 'available'
+      })
+    })
+    
+    res.json({
+      success: true,
+      statuses,
+      totalSites: ids.length
+    })
+  } catch (error) {
+    logger.error('Error getting bulk site status:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+// Data Export Functionality (CSV, PDF, Excel)
+app.get('/api/export/sites/csv', (req, res) => {
+  try {
+    const { status, operator } = req.query
+    
+    // Get sites data
+    const siteMap = new Map()
+    const connectors = simulatorState.connectors || []
+    const currentSessions = simulatorState.currentSessions || []
+
+    // Group connectors by site
+    connectors.forEach(connector => {
+      const siteName = connector.site
+      if (!siteMap.has(siteName)) {
+        siteMap.set(siteName, {
+          id: siteName.toLowerCase().replace(/\s+/g, '-'),
+          name: siteName,
+          address: `${siteName}, Sweden`,
+          connectors: [],
+          maxPower: 0,
+          totalRevenue: 0,
+          totalSessions: 0,
+          utilization: 0,
+          status: 'active',
+          operator: 'VoltPilot'
+        })
+      }
+      
+      const siteData = siteMap.get(siteName)
+      siteData.connectors.push(connector)
+      siteData.maxPower += connector.maxPower || 50
+    })
+
+    // Calculate metrics
+    siteMap.forEach((siteData, siteName) => {
+      const siteConnectors = siteData.connectors
+      const availableConnectors = siteConnectors.filter(c => c.status === 'available').length
+      const totalConnectors = siteConnectors.length
+      
+      siteData.utilization = totalConnectors > 0 ? ((totalConnectors - availableConnectors) / totalConnectors) * 100 : 0
+      
+      const siteSessions = currentSessions.filter(session => {
+        const connector = connectors.find(c => c.id === session.connectorId)
+        return connector && connector.site === siteName
+      })
+      
+      siteData.totalSessions = siteSessions.length
+      siteData.totalRevenue = siteSessions.reduce((sum, session) => sum + (session.totalEnergy * 2.5), 0)
+    })
+
+    // Convert to array and apply filters
+    let sites = Array.from(siteMap.values())
+    
+    if (status && status !== 'all') {
+      sites = sites.filter(site => site.status === status)
+    }
+    
+    if (operator && operator !== 'all') {
+      sites = sites.filter(site => site.operator === operator)
+    }
+
+    // Generate CSV
+    const csvHeaders = 'Site ID,Name,Address,Total Connectors,Max Power (kW),Utilization (%),Total Sessions,Total Revenue (SEK),Status,Operator\n'
+    const csvRows = sites.map(site => 
+      `${site.id},"${site.name}","${site.address}",${site.connectors.length},${site.maxPower},${site.utilization.toFixed(1)},${site.totalSessions},${site.totalRevenue.toFixed(2)},${site.status},${site.operator}`
+    ).join('\n')
+    
+    const csvContent = csvHeaders + csvRows
+    
+    res.setHeader('Content-Type', 'text/csv')
+    res.setHeader('Content-Disposition', `attachment; filename="charging-sites-${new Date().toISOString().split('T')[0]}.csv"`)
+    res.send(csvContent)
+  } catch (error) {
+    logger.error('Error exporting sites CSV:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.get('/api/export/sessions/csv', (req, res) => {
+  try {
+    const { days = 7, limit = 1000 } = req.query
+    const cutoff = Date.now() - (parseInt(days) * 24 * 60 * 60 * 1000)
+    
+    // Get historical sessions
+    const sessions = simulatorState.historicalSessions
+      .filter(session => session.endTime > cutoff)
+      .slice(0, parseInt(limit))
+      .map(session => {
+        const connector = simulatorState.connectors.find(c => c.id === session.connectorId)
+        return {
+          id: session.id,
+          connectorId: session.connectorId,
+          site: connector ? connector.site : 'Unknown',
+          startTime: new Date(session.startTime).toISOString(),
+          endTime: new Date(session.endTime).toISOString(),
+          duration: Math.round((session.endTime - session.startTime) / 60000), // minutes
+          totalEnergy: session.totalEnergy,
+          revenue: session.totalEnergy * 2.5,
+          status: session.status,
+          vehicle: session.vehicle
+        }
+      })
+
+    // Generate CSV
+    const csvHeaders = 'Session ID,Connector ID,Site,Start Time,End Time,Duration (min),Energy (kWh),Revenue (SEK),Status,Vehicle\n'
+    const csvRows = sessions.map(session => 
+      `${session.id},${session.connectorId},"${session.site}","${session.startTime}","${session.endTime}",${session.duration},${session.totalEnergy.toFixed(2)},${session.revenue.toFixed(2)},${session.status},"${session.vehicle}"`
+    ).join('\n')
+    
+    const csvContent = csvHeaders + csvRows
+    
+    res.setHeader('Content-Type', 'text/csv')
+    res.setHeader('Content-Disposition', `attachment; filename="charging-sessions-${new Date().toISOString().split('T')[0]}.csv"`)
+    res.send(csvContent)
+  } catch (error) {
+    logger.error('Error exporting sessions CSV:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.get('/api/export/analytics/csv', (req, res) => {
+  try {
+    const { days = 30 } = req.query
+    const cutoff = Date.now() - (parseInt(days) * 24 * 60 * 60 * 1000)
+    
+    // Get analytics data
+    const recentSessions = simulatorState.historicalSessions.filter(s => s.endTime > cutoff)
+    const totalRevenue = recentSessions.reduce((sum, s) => sum + (s.revenue || 0), 0)
+    const totalEnergy = recentSessions.reduce((sum, s) => sum + (s.totalEnergy || 0), 0)
+    const totalSessions = recentSessions.length
+    const avgSessionDuration = recentSessions.reduce((sum, s) => sum + (s.endTime - s.startTime), 0) / Math.max(totalSessions, 1)
+    
+    // Site-wise analytics
+    const siteAnalytics = new Map()
+    recentSessions.forEach(session => {
+      const connector = simulatorState.connectors.find(c => c.id === session.connectorId)
+      if (connector) {
+        const site = connector.site
+        if (!siteAnalytics.has(site)) {
+          siteAnalytics.set(site, {
+            site,
+            sessions: 0,
+            revenue: 0,
+            energy: 0,
+            avgDuration: 0
+          })
+        }
+        
+        const data = siteAnalytics.get(site)
+        data.sessions++
+        data.revenue += session.totalEnergy * 2.5
+        data.energy += session.totalEnergy
+      }
+    })
+    
+    // Calculate average duration per site
+    siteAnalytics.forEach((data, site) => {
+      const siteSessions = recentSessions.filter(s => {
+        const connector = simulatorState.connectors.find(c => c.id === s.connectorId)
+        return connector && connector.site === site
+      })
+      data.avgDuration = siteSessions.reduce((sum, s) => sum + (s.endTime - s.startTime), 0) / Math.max(siteSessions.length, 1)
+    })
+
+    // Generate CSV
+    const csvHeaders = 'Metric,Value,Unit\n'
+    const summaryRows = [
+      ['Total Sessions', totalSessions, 'sessions'],
+      ['Total Revenue', totalRevenue.toFixed(2), 'SEK'],
+      ['Total Energy', totalEnergy.toFixed(2), 'kWh'],
+      ['Average Session Duration', Math.round(avgSessionDuration / 60000), 'minutes'],
+      ['Average Revenue per Session', totalSessions > 0 ? (totalRevenue / totalSessions).toFixed(2) : 0, 'SEK'],
+      ['Average Energy per Session', totalSessions > 0 ? (totalEnergy / totalSessions).toFixed(2) : 0, 'kWh']
+    ]
+    
+    const siteRows = Array.from(siteAnalytics.values()).map(data => [
+      `Site: ${data.site}`,
+      '',
+      ''
+    ]).concat(
+      Array.from(siteAnalytics.values()).flatMap(data => [
+        ['  Sessions', data.sessions, 'sessions'],
+        ['  Revenue', data.revenue.toFixed(2), 'SEK'],
+        ['  Energy', data.energy.toFixed(2), 'kWh'],
+        ['  Avg Duration', Math.round(data.avgDuration / 60000), 'minutes']
+      ])
+    )
+    
+    const allRows = summaryRows.concat(siteRows)
+    const csvRows = allRows.map(row => row.join(',')).join('\n')
+    const csvContent = csvHeaders + csvRows
+    
+    res.setHeader('Content-Type', 'text/csv')
+    res.setHeader('Content-Disposition', `attachment; filename="analytics-${new Date().toISOString().split('T')[0]}.csv"`)
+    res.send(csvContent)
+  } catch (error) {
+    logger.error('Error exporting analytics CSV:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.get('/api/export/alerts/csv', (req, res) => {
+  try {
+    const { days = 7, severity } = req.query
+    const cutoff = Date.now() - (parseInt(days) * 24 * 60 * 60 * 1000)
+    
+    // Get alerts data
+    let alerts = simulatorState.alerts.filter(alert => alert.timestamp > cutoff)
+    
+    if (severity) {
+      alerts = alerts.filter(alert => alert.severity === severity)
+    }
+
+    // Generate CSV
+    const csvHeaders = 'Alert ID,Type,Severity,Title,Message,Timestamp,Acknowledged,Resolved,Metadata\n'
+    const csvRows = alerts.map(alert => {
+      const metadata = alert.metadata ? JSON.stringify(alert.metadata).replace(/"/g, '""') : ''
+      return `${alert.id},${alert.type},${alert.severity},"${alert.title}","${alert.message}","${new Date(alert.timestamp).toISOString()}",${alert.acknowledged},${alert.resolved},"${metadata}"`
+    }).join('\n')
+    
+    const csvContent = csvHeaders + csvRows
+    
+    res.setHeader('Content-Type', 'text/csv')
+    res.setHeader('Content-Disposition', `attachment; filename="alerts-${new Date().toISOString().split('T')[0]}.csv"`)
+    res.send(csvContent)
+  } catch (error) {
+    logger.error('Error exporting alerts CSV:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+app.get('/api/export/insights/json', (req, res) => {
+  try {
+    const insights = generateAIInsights()
+    const alertAnalytics = {
+      total: simulatorState.alerts.length,
+      byType: {},
+      bySeverity: {},
+      acknowledged: simulatorState.alerts.filter(a => a.acknowledged).length,
+      resolved: simulatorState.alerts.filter(a => a.resolved).length,
+      pending: simulatorState.alerts.filter(a => !a.acknowledged && !a.resolved).length
+    }
+    
+    // Count by type and severity
+    simulatorState.alerts.forEach(alert => {
+      alertAnalytics.byType[alert.type] = (alertAnalytics.byType[alert.type] || 0) + 1
+      alertAnalytics.bySeverity[alert.severity] = (alertAnalytics.bySeverity[alert.severity] || 0) + 1
+    })
+    
+    const exportData = {
+      exportDate: new Date().toISOString(),
+      insights,
+      alertAnalytics,
+      systemStatus: {
+        totalConnectors: simulatorState.connectors.length,
+        activeSessions: simulatorState.currentSessions.length,
+        totalRevenue: simulatorState.totalRevenue,
+        totalEnergy: simulatorState.totalEnergy,
+        isRunning: simulatorState.isRunning
+      }
+    }
+    
+    res.setHeader('Content-Type', 'application/json')
+    res.setHeader('Content-Disposition', `attachment; filename="insights-${new Date().toISOString().split('T')[0]}.json"`)
+    res.json(exportData)
+  } catch (error) {
+    logger.error('Error exporting insights JSON:', error.message)
+    res.status(500).json({ success: false, message: error.message })
+  }
 })
 
 // Grid Integration endpoints
@@ -2345,7 +5157,7 @@ app.get('/api/export/data', (req, res) => {
 })
 
 // Reset simulator endpoint
-app.post('/api/simulator/reset', (req, res) => {
+app.post('/api/simulator/reset', async (req, res) => {
   try {
     // Stop simulator if running
     if (simulatorState.isRunning) {
@@ -2375,8 +5187,8 @@ app.post('/api/simulator/reset', (req, res) => {
       connector.lastUpdate = new Date().toISOString()
     })
     
-    // Reinitialize sample data
-    initializeSampleData()
+    // Reinitialize production data
+    await initializeProductionData()
     
     // Start simulator again
     startSimulator()
@@ -2489,6 +5301,7 @@ app.get('/api/vdv261/preconditioning/status/:vehicleId', (req, res) => {
 })
 
 // VDV 463 Charging Management System API endpoints
+
 app.get('/api/vdv463/charging-requests', (req, res) => {
   try {
     // Simulate charging requests
@@ -2501,7 +5314,7 @@ app.get('/api/vdv463/charging-requests', (req, res) => {
         requestedDuration: 120,
         status: 'pending',
         timestamp: new Date().toISOString(),
-        location: 'Downtown Mall',
+        location: 'OCPP Charging Site',
         estimatedCost: 45.50
       },
       {
@@ -2512,7 +5325,7 @@ app.get('/api/vdv463/charging-requests', (req, res) => {
         requestedDuration: 90,
         status: 'approved',
         timestamp: new Date(Date.now() - 300000).toISOString(),
-        location: 'Business District',
+        location: 'OCPP Charging Site',
         estimatedCost: 32.75
       },
       {
@@ -2523,7 +5336,7 @@ app.get('/api/vdv463/charging-requests', (req, res) => {
         requestedDuration: 60,
         status: 'rejected',
         timestamp: new Date(Date.now() - 600000).toISOString(),
-        location: 'Highway Rest Stop',
+        location: 'OCPP Charging Site',
         estimatedCost: 18.25
       }
     ]
@@ -2598,17 +5411,19 @@ app.get('/api/vdv463/process-control/status', (req, res) => {
 // Improved server startup with better error handling
 const startServer = async () => {
   try {
-    // Initialize with sample data
-    initializeSampleData()
-    initializeIndexes()
-    initializeAIServices()
-    logger.info('✅ Sample data, indexes, and AI services initialized')
+    // Connect to database
+    await dbManager.connect()
+    logger.info(`🗄️  Database connected successfully`)
+    
+    // Initialize system
+    await initializeProductionData()
+    await initializeAIServices()
+    logger.info('✅ System initialized')
     
     server.listen(PORT, HOST, () => {
-      logger.info(`🚀 WATTR Backend v3.6.49 listening on ${HOST}:${PORT}`)
-      logger.info('🔌 OCPP Charging simulator ready')
+      logger.info(`🚀 VoltPilot CSMS v3.6.49 listening on ${HOST}:${PORT}`)
+      logger.info('🔌 OCPP Central System ready')
       logger.info('📊 Dashboard API endpoints available')
-      logger.info('💡 Use POST /api/simulator/start to start the simulator')
       logger.info(`🌐 Server running at http://${HOST}:${PORT}`)
       logger.info(`🏥 Health check available at http://${HOST}:${PORT}/health`)
       logger.info(`🏥 Healthz check available at http://${HOST}:${PORT}/healthz`)
@@ -2620,10 +5435,9 @@ const startServer = async () => {
         const newPort = PORT + 1
         logger.error(`❌ Port ${PORT} is already in use. Trying port ${newPort}...`)
         server.listen(newPort, HOST, () => {
-          logger.info(`🚀 WATTR Backend v3.6.49 listening on ${HOST}:${newPort}`)
-          logger.info('🔌 OCPP Charging simulator ready')
+          logger.info(`🚀 VoltPilot CSMS v3.6.49 listening on ${HOST}:${newPort}`)
+          logger.info('🔌 OCPP Central System ready')
           logger.info('📊 Dashboard API endpoints available')
-          logger.info('💡 Use POST /api/simulator/start to start the simulator')
           logger.info(`🌐 Server running at http://${HOST}:${newPort}`)
           logger.info(`🏥 Health check available at http://${HOST}:${newPort}/health`)
           logger.info(`🏥 Healthz check available at http://${HOST}:${newPort}/healthz`)
@@ -2635,13 +5449,16 @@ const startServer = async () => {
     })
     
     // Graceful shutdown
-    process.on('SIGTERM', () => {
+    process.on('SIGTERM', async () => {
       logger.info('🔄 SIGTERM received, shutting down gracefully...')
       
       // Stop AI services
       if (loadBalancer) {
         loadBalancer.stop()
       }
+      
+      // Close database connection
+      await dbManager.close()
       if (pricingEngine) {
         pricingEngine.stop()
       }

@@ -1,0 +1,134 @@
+version: '3.8'
+
+# SEPARATE Virtual Charge Point Simulators
+# This runs ONLY the simulators - connects to your existing CSMS
+# Usage: docker-compose -f docker-compose.vcp-only.yml up
+
+services:
+  # OCPP 2.0.1 Simulators
+  vcp-001:
+    image: node:20-alpine
+    container_name: vcp-001
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["sh", "-c", "npx tsx index_201.ts"]
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+      - WS_URL=ws://host.docker.internal:3001/ocpp/SIM-001
+      - CP_ID=SIM-001
+      - WS_USERNAME=sim001
+      - WS_PASSWORD=voltpilot2024
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  vcp-002:
+    image: node:20-alpine
+    container_name: vcp-002
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["sh", "-c", "npx tsx index_201.ts"]
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+      - WS_URL=ws://host.docker.internal:3001/ocpp/SIM-002
+      - CP_ID=SIM-002
+      - WS_USERNAME=sim002
+      - WS_PASSWORD=voltpilot2024
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  vcp-003:
+    image: node:20-alpine
+    container_name: vcp-003
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["sh", "-c", "npx tsx index_201.ts"]
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+      - WS_URL=ws://host.docker.internal:3001/ocpp/SIM-003
+      - CP_ID=SIM-003
+      - WS_USERNAME=sim003
+      - WS_PASSWORD=voltpilot2024
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  vcp-004:
+    image: node:20-alpine
+    container_name: vcp-004
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["sh", "-c", "npx tsx index_201.ts"]
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+      - WS_URL=ws://host.docker.internal:3001/ocpp/SIM-004
+      - CP_ID=SIM-004
+      - WS_USERNAME=sim004
+      - WS_PASSWORD=voltpilot2024
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  vcp-005:
+    image: node:20-alpine
+    container_name: vcp-005
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["sh", "-c", "npx tsx index_201.ts"]
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+      - WS_URL=ws://host.docker.internal:3001/ocpp/SIM-005
+      - CP_ID=SIM-005
+      - WS_USERNAME=sim005
+      - WS_PASSWORD=voltpilot2024
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # OCPP 1.6 Simulators (for compatibility testing)
+  vcp-1.6-001:
+    image: node:20-alpine
+    container_name: vcp-1.6-001
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["sh", "-c", "npx tsx index_16.ts"]
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+      - WS_URL=ws://host.docker.internal:3001/ocpp/LEGACY-001
+      - CP_ID=LEGACY-001
+      - WS_USERNAME=sim16_001
+      - WS_PASSWORD=voltpilot2024
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  vcp-1.6-002:
+    image: node:20-alpine
+    container_name: vcp-1.6-002
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["sh", "-c", "npx tsx index_16.ts"]
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+      - WS_URL=ws://host.docker.internal:3001/ocpp/LEGACY-002
+      - CP_ID=LEGACY-002
+      - WS_USERNAME=sim16_002
+      - WS_PASSWORD=voltpilot2024
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react'
 import { FiArrowLeft, FiMapPin, FiZap, FiUsers, FiClock, FiTrendingUp, FiPhone, FiMail, FiSettings, FiAlertCircle, FiCheckCircle, FiXCircle, FiRefreshCw, FiActivity, FiDollarSign, FiBattery, FiWifi, FiCalendar } from 'react-icons/fi'
 import { LineChart, Line, CartesianGrid, XAxis, YAxis, Tooltip, ResponsiveContainer, BarChart, Bar } from 'recharts'
 import { useTheme } from '../App'
+import { getApiUrl } from '../utils/api'
+import { sendRemoteStartTransaction } from '../utils/ocppCommands'
 
 export default function SiteDetail() {
   const [site, setSite] = useState(null)
@@ -31,9 +33,9 @@ export default function SiteDetail() {
       status: 'active',
       totalConnectors: 6,
       availableConnectors: 4,
-      activeSessions: 2,
+      activeSessions: 0,
       totalPower: 150,
-      currentPower: 125,
+      currentPower: 0,
       utilizationRate: 83,
       lastUpdated: new Date().toISOString(),
       features: ['Fast Charging', 'Payment Terminal', 'Restrooms', 'WiFi'],
@@ -60,9 +62,9 @@ export default function SiteDetail() {
       status: 'active',
       totalConnectors: 6,
       availableConnectors: 3,
-      activeSessions: 3,
+      activeSessions: 0,
       totalPower: 120,
-      currentPower: 110,
+      currentPower: 0,
       utilizationRate: 92,
       lastUpdated: new Date().toISOString(),
       features: ['Satellite Charging', 'Mobile App', 'Reservation System'],
@@ -112,18 +114,18 @@ export default function SiteDetail() {
   // Sample connector data
   const demoConnectors = {
     1: [
-      { id: 1, status: 'charging', vehicle: 'Tesla Model 3', power: 75, soc: 65, energy: 12.5, startTime: '10:30' },
-      { id: 2, status: 'charging', vehicle: 'Nissan Leaf', power: 50, soc: 45, energy: 8.2, startTime: '11:15' },
+      { id: 1, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null },
+      { id: 2, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null },
       { id: 3, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null },
       { id: 4, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null },
       { id: 5, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null },
       { id: 6, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null }
     ],
     2: [
-      { id: 1, status: 'charging', vehicle: 'BMW i3', power: 60, soc: 80, energy: 15.2, startTime: '09:45' },
+      { id: 1, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null },
       { id: 2, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null },
-      { id: 3, status: 'charging', vehicle: 'Audi e-tron', power: 50, soc: 65, energy: 12.8, startTime: '10:20' },
-      { id: 4, status: 'charging', vehicle: 'Volkswagen ID.4', power: 40, soc: 45, energy: 8.5, startTime: '11:00' },
+      { id: 3, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null },
+      { id: 4, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null },
       { id: 5, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null },
       { id: 6, status: 'available', vehicle: null, power: 0, soc: null, energy: 0, startTime: null }
     ],
@@ -148,7 +150,7 @@ export default function SiteDetail() {
       data.push({
         time: hour.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
         power: Math.round(power),
-        sessions: Math.floor(Math.random() * 5) + 1,
+        sessions: 0,
         energy: Math.round(power * 0.8 + Math.random() * 20), // kWh
         utilization: Math.round((Math.random() * 40) + 30) // 30-70%
       })
@@ -164,7 +166,7 @@ export default function SiteDetail() {
       const day = new Date(now.getTime() - i * 24 * 60 * 60 * 1000)
       data.push({
         day: day.toLocaleDateString('en-US', { weekday: 'short' }),
-        sessions: Math.floor(Math.random() * 20) + 10,
+        sessions: 0,
         energy: Math.floor(Math.random() * 500) + 200,
         revenue: Math.floor(Math.random() * 1000) + 500,
         avgDuration: Math.floor(Math.random() * 30) + 30
@@ -182,7 +184,7 @@ export default function SiteDetail() {
       data.push({
         date: day.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
         revenue: Math.floor(Math.random() * 2000) + 800,
-        sessions: Math.floor(Math.random() * 15) + 5,
+        sessions: 0,
         energy: Math.floor(Math.random() * 800) + 300
       })
     }
@@ -217,7 +219,41 @@ export default function SiteDetail() {
 
   useEffect(() => {
     const loadSiteData = async () => {
-      // Load demo data immediately - no artificial delay needed
+      try {
+        // Try to fetch real site data from API first
+        const response = await fetch(getApiUrl('/api/sites'))
+        if (response.ok) {
+          const data = await response.json()
+          const siteData = data.sites.find(site => site.id === siteId)
+          if (siteData) {
+            console.log('Loading SiteDetail with real data:', siteData)
+            setSite(siteData)
+            // Convert API connectors to the format expected by the component
+            const apiConnectors = siteData.connectors || []
+            setConnectors(apiConnectors.map(connector => ({
+              id: connector.id,
+              status: connector.status,
+              power: connector.power || 0,
+              temperature: 22, // Default temperature
+              voltage: connector.voltage || 400,
+              current: connector.current || 0,
+              session: connector.session,
+              errorCode: connector.errorCode,
+              lastUpdate: connector.lastUpdate
+            })))
+            setPowerData(generatePowerData())
+            setSessionData(generateSessionData())
+            setRevenueData(generateRevenueData())
+            setAlerts(generateAlerts())
+            setInitialLoading(false)
+            return
+          }
+        }
+      } catch (error) {
+        console.log('API not available, using demo data:', error.message)
+      }
+      
+      // Fallback to demo data if API is not available or site not found
       const siteData = demoSites[siteId]
       if (siteData) {
         setSite(siteData)
@@ -266,6 +302,24 @@ export default function SiteDetail() {
         case 'faulted': return 'bg-red-100 text-red-800'
         default: return 'bg-gray-100 text-gray-800'
       }
+    }
+  }
+
+  const handleStartTransaction = async (connectorId) => {
+    try {
+      console.log(`Starting transaction for connector ${connectorId} on site ${siteId}`)
+      const result = await sendRemoteStartTransaction(connectorId, "TEST_USER_001")
+      if (result.success) {
+        console.log('Transaction started successfully:', result)
+        // Refresh the site data to show updated status
+        window.location.reload()
+      } else {
+        console.error('Failed to start transaction:', result.error)
+        alert(`Failed to start transaction: ${result.error}`)
+      }
+    } catch (error) {
+      console.error('Error starting transaction:', error)
+      alert(`Error starting transaction: ${error.message}`)
     }
   }
 
@@ -570,10 +624,23 @@ export default function SiteDetail() {
                 {connectors.map((connector) => (
                   <div
                     key={connector.id}
+                    onClick={() => {
+                      if (connector.status === 'Available' && site.id !== 'ocpp-test-site') {
+                        handleStartTransaction(connector.id)
+                      }
+                    }}
                     className={`p-4 rounded-lg border transition-colors ${
+                      site.id === 'ocpp-test-site' 
+                        ? 'cursor-default' 
+                        : 'cursor-pointer hover:shadow-md'
+                    } ${
                       isDark 
-                        ? 'bg-slate-700 border-slate-600' 
-                        : 'bg-slate-50 border-slate-200'
+                        ? 'bg-slate-700 border-slate-600 hover:bg-slate-600' 
+                        : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
+                    } ${
+                      connector.status === 'Available' && site.id !== 'ocpp-test-site' 
+                        ? 'hover:border-green-300' 
+                        : 'cursor-not-allowed opacity-75'
                     }`}
                   >
                     <div className="flex items-center justify-between mb-3">
@@ -623,6 +690,25 @@ export default function SiteDetail() {
                             }`}>{connector.startTime}</p>
                           </div>
                         )}
+                      </div>
+                    )}
+                    
+                    {connector.status === 'Available' && site.id !== 'ocpp-test-site' && (
+                      <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-600">
+                        <p className={`text-xs text-center transition-colors ${
+                          isDark ? 'text-green-400' : 'text-green-600'
+                        }`}>
+                          Click to start charging
+                        </p>
+                      </div>
+                    )}
+                    {connector.status === 'Available' && site.id === 'ocpp-test-site' && (
+                      <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-600">
+                        <p className={`text-xs text-center transition-colors ${
+                          isDark ? 'text-blue-400' : 'text-blue-600'
+                        }`}>
+                          Auto testing via OCPP
+                        </p>
                       </div>
                     )}
                   </div>

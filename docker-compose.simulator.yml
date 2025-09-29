@@ -1,0 +1,132 @@
+version: '3.8'
+
+services:
+  # Din CSMS (backend)
+  csms:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: voltpilot-csms
+    environment:
+      NODE_ENV: development
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: voltpilot
+      DB_USER: postgres
+      DB_PASSWORD: password
+      PORT: 3001
+      OCPP_WS_PORT: 3002
+    ports:
+      - "3001:3001"  # HTTP API
+      - "3002:3002"  # OCPP WebSocket
+    depends_on:
+      - postgres
+    networks:
+      - voltpilot-network
+
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: voltpilot-postgres
+    environment:
+      POSTGRES_DB: voltpilot
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+    networks:
+      - voltpilot-network
+
+  # Frontend
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: voltpilot-frontend
+    environment:
+      VITE_API_URL: http://localhost:3001
+      VITE_OCPP_WS_URL: ws://localhost:3002
+    ports:
+      - "5173:5173"
+    depends_on:
+      - csms
+    networks:
+      - voltpilot-network
+
+  # Virtual Charge Points - SEPARATE containers (not part of CSMS)
+  # OCPP 2.0.1 Simulators
+  vcp-001:
+    image: node:20-alpine
+    container_name: vcp-001
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["node", "index_201.ts", "--cpid=SIM-001", "--url=ws://csms:3002/ocpp/SIM-001", "--ocpp=2.0.1"]
+    depends_on:
+      - csms
+    networks:
+      - voltpilot-network
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+
+  vcp-002:
+    image: node:20-alpine
+    container_name: vcp-002
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["node", "index_201.ts", "--cpid=SIM-002", "--url=ws://csms:3002/ocpp/SIM-002", "--ocpp=2.0.1"]
+    depends_on:
+      - csms
+    networks:
+      - voltpilot-network
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+
+  vcp-003:
+    image: node:20-alpine
+    container_name: vcp-003
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["node", "index_201.ts", "--cpid=SIM-003", "--url=ws://csms:3002/ocpp/SIM-003", "--ocpp=2.0.1"]
+    depends_on:
+      - csms
+    networks:
+      - voltpilot-network
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+
+  # OCPP 1.6 för bakåtkompatibilitet
+  vcp-1.6-001:
+    image: node:20-alpine
+    container_name: vcp-1.6-001
+    working_dir: /app
+    volumes:
+      - ./ocpp-virtual-charge-point:/app
+    command: ["node", "index_16.ts", "--cpid=LEGACY-001", "--url=ws://csms:3002/ocpp/LEGACY-001", "--ocpp=1.6"]
+    depends_on:
+      - csms
+    networks:
+      - voltpilot-network
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  voltpilot-network:
+    driver: bridge

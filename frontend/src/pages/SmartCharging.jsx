@@ -5,8 +5,9 @@ import { useTheme } from '../App'
 import { useUser } from '../contexts/UserContext'
 import SettingsButton from '../components/SettingsButton'
 import ChargingTimeline from '../components/ChargingTimeline'
+import AdvancedChargingTimeline from '../components/AdvancedChargingTimeline'
 import PowerPriceChart from '../components/PowerPriceChart'
-import { ChargingPlanner, generateSampleVehiclePlans, generateSamplePriceSteps } from '../utils/chargingPlanner'
+import { ChargingPlanner } from '../utils/chargingPlanner'
 import { getApiUrl } from '../utils/api'
 
 export default function SmartCharging() {
@@ -17,10 +18,12 @@ export default function SmartCharging() {
   const [showOptimization, setShowOptimization] = useState(false)
   const [optimizationResults, setOptimizationResults] = useState(null)
   
+  // Smart Charging state
+  const [scheduleChanges, setScheduleChanges] = useState([])
+  
   // VDV 463 - Charging Management System Interface
   const [chargingRequests, setChargingRequests] = useState([])
   const [processControl, setProcessControl] = useState({
-    activeSessions: 0,
     queuedRequests: 0,
     systemStatus: 'operational'
   })
@@ -55,6 +58,33 @@ export default function SmartCharging() {
   const [dragOverTime, setDragOverTime] = useState(null)
   const { isDark } = useTheme()
   const { hasPermission } = useUser()
+
+  // OCPP Command Handlers
+  const handleOCPPCommand = useCallback((command) => {
+    setOcppCommands(prev => [...prev, {
+      ...command,
+      timestamp: new Date().toISOString(),
+      id: Date.now()
+    }])
+    console.log('OCPP Command sent:', command)
+  }, [])
+
+  const handlePowerLimitExceeded = useCallback((violation) => {
+    setPowerLimitViolations(prev => [...prev, {
+      ...violation,
+      timestamp: new Date().toISOString(),
+      id: Date.now()
+    }])
+    console.warn('Power limit exceeded:', violation)
+  }, [])
+
+  const handleScheduleChanged = useCallback(() => {
+    setScheduleChanges(prev => [...prev, {
+      timestamp: new Date().toISOString(),
+      id: Date.now()
+    }])
+    console.log('Schedule changed')
+  }, [])
   
   // Smart Charging settings
   const [settings, setSettings] = useState({
@@ -65,8 +95,8 @@ export default function SmartCharging() {
     enableNotifications: true
   })
 
-  // Power & Planning state
-  const [activeTab, setActiveTab] = useState('overview') // 'overview', 'planning', 'conflicts', 'optimize', 'rules'
+  // Smart Charging state
+  const [activeTab, setActiveTab] = useState('overview') // Only overview for production
   const [vehiclePlans, setVehiclePlans] = useState([])
   const [siteConstraints, setSiteConstraints] = useState({
     maxPower: 3800, // kW
@@ -85,175 +115,9 @@ export default function SmartCharging() {
   const [filterBehindPlan, setFilterBehindPlan] = useState(false)
   const [showFullScreen, setShowFullScreen] = useState(false)
   const [searchFilter, setSearchFilter] = useState('')
-  const [autoReplan, setAutoReplan] = useState(true)
-  const [showKeyboardShortcuts, setShowKeyboardShortcuts] = useState(false)
-  
-  // Power & Planning specific state
-  const [isPlanning, setIsPlanning] = useState(false)
-  const [optimizationResult, setOptimizationResult] = useState(null)
-  const [selectedVehicleForPlanning, setSelectedVehicleForPlanning] = useState(null)
+  // Smart Charging specific state
 
-  // Sample vehicle data matching the image
-  const sampleVehicles = [
-    {
-      id: '6112',
-      type: 'Electric Bus',
-      model: 'BYD K9',
-      capacity: 80,
-      currentSOC: 22,
-      targetSOC: 90,
-      status: 'charging',
-      chargingPower: 58,
-      estimatedCompletion: '05:45',
-      batteryCapacity: 324,
-      efficiency: 1.2,
-      chargingSessions: [
-        { start: '10:00', end: '12:30', power: 58, soc: 22 }
-      ]
-    },
-    {
-      id: '6113',
-      type: 'Electric Bus',
-      model: 'Proterra ZX5',
-      capacity: 75,
-      currentSOC: 36,
-      targetSOC: 85,
-      status: 'charging',
-      chargingPower: 117,
-      estimatedCompletion: '06:15',
-      batteryCapacity: 440,
-      efficiency: 1.1,
-      chargingSessions: [
-        { start: '11:15', end: '13:00', power: 117, soc: 36 }
-      ]
-    },
-    {
-      id: '6114',
-      type: 'Electric Bus',
-      model: 'New Flyer XE40',
-      capacity: 85,
-      currentSOC: 49,
-      targetSOC: 95,
-      status: 'charging',
-      chargingPower: 97,
-      estimatedCompletion: '06:20',
-      batteryCapacity: 300,
-      efficiency: 1.3,
-      chargingSessions: [
-        { start: '09:30', end: '14:00', power: 97, soc: 49 }
-      ]
-    },
-    {
-      id: '6115',
-      type: 'Electric Bus',
-      model: 'BYD K9',
-      capacity: 80,
-      currentSOC: 15,
-      targetSOC: 90,
-      status: 'charging',
-      chargingPower: 200,
-      estimatedCompletion: '06:15',
-      batteryCapacity: 324,
-      efficiency: 1.2,
-      chargingSessions: [
-        { start: '12:00', end: '15:30', power: 200, soc: 15 }
-      ]
-    },
-    {
-      id: '6116',
-      type: 'Electric Bus',
-      model: 'Proterra ZX5',
-      capacity: 75,
-      currentSOC: 100,
-      targetSOC: 100,
-      status: 'ready',
-      chargingPower: 0,
-      estimatedCompletion: 'Ready',
-      batteryCapacity: 440,
-      efficiency: 1.1,
-      chargingSessions: []
-    },
-    {
-      id: '6117',
-      type: 'Electric Bus',
-      model: 'New Flyer XE40',
-      capacity: 85,
-      currentSOC: 78,
-      targetSOC: 95,
-      status: 'charging',
-      chargingPower: 85,
-      estimatedCompletion: '06:45',
-      batteryCapacity: 300,
-      efficiency: 1.3,
-      chargingSessions: [
-        { start: '11:45', end: '13:30', power: 85, soc: 78 }
-      ]
-    },
-    {
-      id: '6118',
-      type: 'Electric Bus',
-      model: 'BYD K9',
-      capacity: 80,
-      currentSOC: 92,
-      targetSOC: 95,
-      status: 'charging',
-      chargingPower: 45,
-      estimatedCompletion: '06:20',
-      batteryCapacity: 324,
-      efficiency: 1.2,
-      chargingSessions: [
-        { start: '10:30', end: '14:15', power: 45, soc: 92 }
-      ]
-    },
-    {
-      id: '6119',
-      type: 'Electric Bus',
-      model: 'Proterra ZX5',
-      capacity: 75,
-      currentSOC: 65,
-      targetSOC: 85,
-      status: 'charging',
-      chargingPower: 120,
-      estimatedCompletion: '06:30',
-      batteryCapacity: 440,
-      efficiency: 1.1,
-      chargingSessions: [
-        { start: '12:15', end: '14:45', power: 120, soc: 65 }
-      ]
-    },
-    {
-      id: '6120',
-      type: 'Electric Bus',
-      model: 'New Flyer XE40',
-      capacity: 85,
-      currentSOC: 30,
-      targetSOC: 95,
-      status: 'charging',
-      chargingPower: 150,
-      estimatedCompletion: '06:00',
-      batteryCapacity: 300,
-      efficiency: 1.3,
-      chargingSessions: [
-        { start: '11:00', end: '15:00', power: 150, soc: 30 }
-      ]
-    },
-    {
-      id: 'TP 8',
-      type: 'Electric Bus',
-      model: 'BYD K9',
-      capacity: 80,
-      currentSOC: 85,
-      targetSOC: 90,
-      status: 'charging',
-      chargingPower: 75,
-      estimatedCompletion: '06:10',
-      batteryCapacity: 324,
-      efficiency: 1.2,
-      chargingSessions: [
-        { start: '10:45', end: '13:15', power: 75, soc: 85 }
-      ]
-    }
-  ]
+  // Real vehicle data will be fetched from API
 
   // Generate power consumption and Nordpool price data
   const generatePowerConsumptionData = () => {
@@ -300,31 +164,31 @@ export default function SmartCharging() {
     return data
   }
 
-  const powerConsumptionData = generatePowerConsumptionData()
+  const powerConsumptionData = useMemo(() => generatePowerConsumptionData(), [currentTime])
 
   useEffect(() => {
     const timer = setInterval(() => {
       setCurrentTime(new Date())
-    }, 1000)
+    }, 5000) // Reduced frequency from 1000ms to 5000ms (5 seconds)
 
     // Simulate data loading
     setTimeout(() => {
-      // Load vehicles data
-      setVehicles(sampleVehicles)
+      // Load vehicles data from API
+      setVehicles([])
       
       setChargingData({
-        totalVehicles: sampleVehicles.length,
-        chargingVehicles: sampleVehicles.filter(v => v.status === 'charging').length,
-        readyVehicles: sampleVehicles.filter(v => v.status === 'ready').length,
-        totalPower: sampleVehicles.reduce((sum, v) => sum + v.chargingPower, 0),
-        currentPower: sampleVehicles.filter(v => v.status === 'charging').reduce((sum, v) => sum + v.chargingPower, 0)
+        totalVehicles: 0,
+        chargingVehicles: 0,
+        readyVehicles: 0,
+        totalPower: 0,
+        currentPower: 0
       })
       
       // VDV 463 - Load charging requests
       fetchChargingRequests()
       
       setLoading(false)
-    }, 1000)
+    }, 100) // Reduced delay from 1000ms to 100ms
 
     return () => clearInterval(timer)
   }, [])
@@ -333,12 +197,9 @@ export default function SmartCharging() {
   useEffect(() => {
     const initializePowerPlanningData = () => {
       try {
-        // Generate sample data
-        const sampleVehicles = generateSampleVehiclePlans()
-        const samplePrices = generateSamplePriceSteps()
-        
-        setVehiclePlans(sampleVehicles)
-        setPriceSteps(samplePrices)
+        // Initialize with empty data for production
+        setVehiclePlans([])
+        setPriceSteps([])
         
         // Run initial planning
         runPlanning()
@@ -508,31 +369,11 @@ export default function SmartCharging() {
       }
     } catch (error) {
       console.error('VDV 463: Error fetching charging requests:', error)
-      // Demo data fallback
-      const demoRequests = [
-        {
-          id: 'REQ001',
-          vehicleId: '6112',
-          priority: 'high',
-          requestedPower: 150,
-          estimatedDuration: 45,
-          status: 'pending',
-          timestamp: new Date().toISOString()
-        },
-        {
-          id: 'REQ002',
-          vehicleId: '6113',
-          priority: 'normal',
-          requestedPower: 100,
-          estimatedDuration: 60,
-          status: 'queued',
-          timestamp: new Date(Date.now() - 300000).toISOString()
-        }
-      ]
-      setChargingRequests(demoRequests)
+      // Set empty data for production
+      setChargingRequests([])
       setProcessControl(prev => ({
         ...prev,
-        queuedRequests: demoRequests.length
+        queuedRequests: 0
       }))
     }
   }
@@ -554,10 +395,8 @@ export default function SmartCharging() {
       }
     } catch (error) {
       console.error('VDV 463: Error processing charging request:', error)
-      // Demo mode fallback
-      setChargingRequests(prev => prev.map(req => 
-        req.id === requestId ? { ...req, status: action } : req
-      ))
+      // Handle error in production
+      console.error('Failed to process charging request:', error)
     }
   }
 
@@ -621,16 +460,8 @@ export default function SmartCharging() {
       }
     } catch (error) {
       console.error('VDV 261: Error starting preconditioning:', error)
-      // Fallback to demo mode
-      setPreconditioningStatus(prev => ({
-        ...prev,
-        [vehicleId]: {
-          status: 'active',
-          startTime: new Date(),
-          settings: preconditioningSettings,
-          demoMode: true
-        }
-      }))
+      // Handle error in production
+      console.error('Failed to start preconditioning:', error)
     }
   }
 
@@ -764,21 +595,21 @@ export default function SmartCharging() {
       savings: 0,
       recommendations: [
         {
-          vehicle: '6112',
+          vehicle: null,
           current: '10:00-12:30',
           optimized: '22:00-00:30',
           savings: '€12.50',
           reason: 'Lower electricity rates during night hours'
         },
         {
-          vehicle: '6113',
+          vehicle: null,
           current: '11:15-13:00',
           optimized: '23:00-01:45',
           savings: '€18.75',
           reason: 'Peak demand avoidance'
         },
         {
-          vehicle: '6114',
+          vehicle: null,
           current: '09:30-14:00',
           optimized: '20:00-01:30',
           savings: '€25.00',
@@ -860,43 +691,7 @@ export default function SmartCharging() {
     return steps
   }
 
-  // Keyboard shortcuts
-  useEffect(() => {
-    const handleKeyboardShortcuts = (e) => {
-      if (e.ctrlKey || e.metaKey) {
-        switch (e.key) {
-          case 'e':
-            e.preventDefault()
-            // Toggle edit mode
-            break
-          case 'r':
-            e.preventDefault()
-            // Run optimization
-            break
-          case 'f':
-            e.preventDefault()
-            setShowFullScreen(!showFullScreen)
-            break
-          case 'k':
-            e.preventDefault()
-            setShowKeyboardShortcuts(!showKeyboardShortcuts)
-            break
-          case 'a':
-            e.preventDefault()
-            // Auto-replan
-            break
-        }
-      }
-      
-      if (e.key === 'Escape') {
-        setShowFullScreen(false)
-        setShowKeyboardShortcuts(false)
-      }
-    }
-
-    document.addEventListener('keydown', handleKeyboardShortcuts)
-    return () => document.removeEventListener('keydown', handleKeyboardShortcuts)
-  }, [showFullScreen, showKeyboardShortcuts])
+  // Smart Charging initialization
 
   // Initialize vehicle plans data
   useEffect(() => {
@@ -952,7 +747,7 @@ export default function SmartCharging() {
           plannedCharging,
           constraints: [
             { type: 'departure', time: vehicle.departureTime || '06:00', soc: vehicle.targetSOC || 90, label: 'Departure' },
-            { type: 'minimum', time: '00:00', soc: 20, label: 'Min SOC' }
+            { type: 'minimum', time: '00:00', soc: 0, label: 'Min SOC' }
           ],
           isBehindPlan: Math.random() > 0.7, // 30% chance of being behind plan
           estimatedCompletion: vehicle.estimatedCompletion
@@ -2591,10 +2386,10 @@ export default function SmartCharging() {
                   </td>
                   <td className={`py-3 px-4 transition-colors ${
                     isDark ? 'text-white' : 'text-gray-900'
-                  }`}>{vehicle.chargingSessions?.length || Math.floor(Math.random() * 50) + 10}</td>
+                  }`}>{vehicle.chargingSessions?.length || 0}</td>
                   <td className={`py-3 px-4 transition-colors ${
                     isDark ? 'text-white' : 'text-gray-900'
-                  }`}>{vehicle.totalEnergy || `${(Math.random() * 5000 + 1000).toFixed(0)} kWh`}</td>
+                  }`}>{vehicle.totalEnergy || "0 kWh"}</td>
                   <td className="py-3 px-4">
                     <span className={`px-2 py-1 rounded-full text-xs font-medium transition-colors ${
                       getVehicleStatusColor(vehicle.status)
@@ -2688,53 +2483,7 @@ export default function SmartCharging() {
             }`}>Intelligent vehicle charging management and optimization</p>
           </div>
           
-          {/* Power & Planning Tabs */}
-          <div className="flex items-center space-x-2">
-            <div className={`flex rounded-lg p-1 transition-colors ${
-              isDark ? 'bg-slate-700' : 'bg-slate-100'
-            }`}>
-              <button
-                onClick={() => setActiveTab('overview')}
-                className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                  activeTab === 'overview'
-                    ? (isDark ? 'bg-slate-600 text-white' : 'bg-white text-slate-900 shadow-sm')
-                    : (isDark ? 'text-slate-300 hover:text-white' : 'text-slate-600 hover:text-slate-900')
-                }`}
-              >
-                Overview
-              </button>
-              <button
-                onClick={() => setActiveTab('planning')}
-                className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                  activeTab === 'planning'
-                    ? (isDark ? 'bg-slate-600 text-white' : 'bg-white text-slate-900 shadow-sm')
-                    : (isDark ? 'text-slate-300 hover:text-white' : 'text-slate-600 hover:text-slate-900')
-                }`}
-              >
-                Power & Planning
-              </button>
-              <button
-                onClick={() => setActiveTab('conflicts')}
-                className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                  activeTab === 'conflicts'
-                    ? (isDark ? 'bg-slate-600 text-white' : 'bg-white text-slate-900 shadow-sm')
-                    : (isDark ? 'text-slate-300 hover:text-white' : 'text-slate-600 hover:text-slate-900')
-                }`}
-              >
-                Conflicts
-              </button>
-              <button
-                onClick={() => setActiveTab('optimize')}
-                className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                  activeTab === 'optimize'
-                    ? (isDark ? 'bg-slate-600 text-white' : 'bg-white text-slate-900 shadow-sm')
-                    : (isDark ? 'text-slate-300 hover:text-white' : 'text-slate-600 hover:text-slate-900')
-                }`}
-              >
-                Optimize
-              </button>
-            </div>
-          </div>
+          {/* Smart Charging Overview - Production Ready */}
           <div className="flex items-center space-x-4">
             {/* VDV 463 - Charging Management System Interface */}
             <button
@@ -2795,51 +2544,14 @@ export default function SmartCharging() {
           </div>
         )}
 
-        {activeTab === 'planning' && (
+        {/* Smart Charging Overview - Production Ready */}
           <div className="space-y-6">
-            {/* Power & Planning Timeline */}
-            <ChargingTimeline
-              vehiclePlans={vehiclePlans}
-              conflicts={conflicts}
-              currentTime={currentTime}
-              onVehicleClick={setSelectedVehicleForPlanning}
-              pinnedVehicles={pinnedVehicles}
-              onTogglePin={(vehicleId) => {
-                const newPinned = new Set(pinnedVehicles)
-                if (newPinned.has(vehicleId)) {
-                  newPinned.delete(vehicleId)
-                } else {
-                  newPinned.add(vehicleId)
-                }
-                setPinnedVehicles(newPinned)
-              }}
-              isPlanning={isPlanning}
-            />
-            
-            {/* Power & Price Chart */}
-            <PowerPriceChart
-              vehiclePlans={vehiclePlans}
-              priceSteps={priceSteps}
-              siteConstraints={siteConstraints}
-              currentTime={currentTime}
-              conflicts={conflicts}
-            />
-          </div>
-        )}
-
-        {activeTab === 'conflicts' && (
-          <div className="space-y-6">
-            {/* Conflicts View */}
-            {renderConflictsView()}
-          </div>
-        )}
-
-        {activeTab === 'optimize' && (
-          <div className="space-y-6">
-            {/* Optimization View */}
-            {renderOptimizationView()}
-          </div>
-        )}
+          {/* Dashboard Overview */}
+          {renderDashboardOverview()}
+          
+          {/* Smart Insights & Cost Optimization */}
+          {renderSmartInsights()}
+                            </div>
       </div>
 
       {/* Vehicle Detail Modal with VDV 261 */}
@@ -3356,15 +3068,7 @@ export default function SmartCharging() {
                         {processControl.systemStatus.toUpperCase()}
                       </span>
                     </div>
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div>
-                        <span className={`transition-colors ${
-                          isDark ? 'text-slate-400' : 'text-gray-600'
-                        }`}>Active Sessions:</span>
-                        <span className={`ml-1 font-medium transition-colors ${
-                          isDark ? 'text-white' : 'text-gray-900'
-                        }`}>{processControl.activeSessions}</span>
-                      </div>
+                    <div className="text-xs">
                       <div>
                         <span className={`transition-colors ${
                           isDark ? 'text-slate-400' : 'text-gray-600'

@@ -2,7 +2,12 @@
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
 // Helper function to build API URLs
-export const getApiUrl = (endpoint) => {
+export const getApiUrl = (endpoint = '') => {
+  // Handle undefined or null endpoint
+  if (!endpoint) {
+    endpoint = '';
+  }
+  
   // Remove leading slash if present
   const cleanEndpoint = endpoint.startsWith('/') ? endpoint.slice(1) : endpoint;
   

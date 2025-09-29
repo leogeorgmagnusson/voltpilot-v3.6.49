@@ -4,10 +4,11 @@ import ChargeVision from './pages/ChargeVision'
 import Sessions from './pages/Sessions'
 import SmartCharging from './pages/SmartCharging'
 import Vehicles from './pages/Vehicles'
-import Simulator from './pages/Simulator'
 import ChargingSites from './pages/ChargingSites'
 import SiteDetail from './pages/SiteDetail'
 import Login from './pages/Login'
+import ServiceCenter from './pages/ServiceCenter'
+import Analytics from './pages/Analytics'
 import { UserProvider, useUser } from './contexts/UserContext'
 import { FiSun, FiMoon, FiDownload, FiSettings, FiLogOut, FiChevronDown, FiGlobe, FiShield } from 'react-icons/fi'
 import { getApiUrl } from './utils/api'
@@ -92,8 +93,11 @@ function AppContent() {
     setTab('charging-sites')
   }
 
-  const handleSiteClick = (siteId) => {
-    setChargeVisionSiteId(Number(siteId)) // Explicitly convert to Number
+  const handleSiteClick = (site) => {
+    // Handle both site object and siteId for backward compatibility
+    const siteId = typeof site === 'object' ? site.id : site
+    console.log('Site clicked:', site, 'Extracted siteId:', siteId)
+    setChargeVisionSiteId(siteId) // Keep original type (string or number)
     setTab('chargevision')
   }
 
@@ -224,9 +228,10 @@ function AppContent() {
             <Tab active={tab==='dashboard'} onClick={()=>handleTabChange('dashboard')} isDark={isDark}>Dashboard</Tab>
             <Tab active={tab==='charging-sites'} onClick={()=>handleTabChange('charging-sites')} isDark={isDark}>Charging Sites</Tab>
             <Tab active={tab==='sessions'} onClick={()=>handleTabChange('sessions')} isDark={isDark}>Sessions</Tab>
+            <Tab active={tab==='analytics'} onClick={()=>handleTabChange('analytics')} isDark={isDark}>🧠 Analytics</Tab>
             <Tab active={tab==='smart'} onClick={()=>handleTabChange('smart')} isDark={isDark}>Smart Charging</Tab>
             <Tab active={tab==='vehicles'} onClick={()=>handleTabChange('vehicles')} isDark={isDark}>Vehicles</Tab>
-            <Tab active={tab==='simulator'} onClick={()=>handleTabChange('simulator')} isDark={isDark}>Simulator</Tab>
+            <Tab active={tab==='service-center'} onClick={()=>handleTabChange('service-center')} isDark={isDark}>Service Center</Tab>
           </div>
         </header>
         <main className='w-full'>
@@ -239,15 +244,16 @@ function AppContent() {
             
             // Handle ChargeVision with siteId
             if (tab === 'chargevision') {
-              return <ChargeVision key={chargeVisionSiteId || 'default'} siteId={chargeVisionSiteId || 1} onBack={handleChargeVisionBack} />
+              return <ChargeVision key={chargeVisionSiteId || 'default'} siteId={chargeVisionSiteId || 'ocpp-site'} onBack={handleChargeVisionBack} />
             }
             
             // Regular tab navigation
             if (tab === 'dashboard') return <Dashboard/>
             if (tab === 'sessions') return <Sessions/>
+            if (tab === 'analytics') return <Analytics/>
             if (tab === 'smart') return <SmartCharging/>
             if (tab === 'vehicles') return <Vehicles/>
-            if (tab === 'simulator') return <Simulator/>
+            if (tab === 'service-center') return <ServiceCenter/>
             if (tab === 'charging-sites') return <ChargingSites onSiteClick={handleSiteClick}/>
             return <Dashboard/>
           })()}

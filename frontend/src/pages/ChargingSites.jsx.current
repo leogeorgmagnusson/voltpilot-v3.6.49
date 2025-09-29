@@ -1,0 +1,760 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react'
+import { MapContainer, TileLayer, Marker, Popup, ZoomControl, useMap } from 'react-leaflet'
+import { Icon } from 'leaflet'
+import { FiMapPin, FiZap, FiUsers, FiClock, FiTrendingUp, FiArrowRight, FiSearch, FiFilter, FiRefreshCw, FiMap, FiList, FiGrid, FiAlertTriangle, FiCheckCircle, FiSettings, FiEye, FiSun, FiBell, FiX, FiChevronDown, FiChevronUp, FiTarget, FiDollarSign, FiTool, FiPlus, FiMoreVertical } from 'react-icons/fi'
+import { useTheme } from '../App'
+import { useUser } from '../contexts/UserContext'
+import SettingsButton from '../components/SettingsButton'
+import { getApiUrl } from '../utils/api'
+
+// Custom zoom control component
+function CustomZoomControl({ isDark }) {
+  const map = useMap()
+  
+  return (
+    <div className="absolute top-4 right-4 z-[1000] flex flex-col space-y-1">
+      <button
+        onClick={() => map.zoomIn()}
+        className={`w-10 h-10 flex items-center justify-center rounded-lg shadow-lg border transition-colors ${
+          isDark 
+            ? 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700' 
+            : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+        }`}
+        title="Zoom In"
+      >
+        <FiChevronUp className="w-5 h-5" />
+      </button>
+      <button
+        onClick={() => map.zoomOut()}
+        className={`w-10 h-10 flex items-center justify-center rounded-lg shadow-lg border transition-colors ${
+          isDark 
+            ? 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700' 
+            : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+        }`}
+        title="Zoom Out"
+      >
+        <FiChevronDown className="w-5 h-5" />
+      </button>
+    </div>
+  )
+}
+
+// Fit to sites component
+function FitToSites() {
+  const map = useMap()
+  
+  useEffect(() => {
+    const handleFitToSites = () => {
+      if (window.fitToSites) {
+        map.fitBounds(window.fitToSites, { padding: [20, 20] })
+        window.fitToSites = null
+      }
+    }
+    
+    const interval = setInterval(handleFitToSites, 100)
+    return () => clearInterval(interval)
+  }, [map])
+  
+  return null
+}
+
+export default function ChargingSites({ onSiteClick }) {
+  const { isDark } = useTheme()
+  const { user } = useUser()
+  const [sites, setSites] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
+  const [selectedSite, setSelectedSite] = useState(null)
+  const [viewMode, setViewMode] = useState('grid') // 'grid', 'list', or 'map'
+  const [searchTerm, setSearchTerm] = useState('')
+  const [filterStatus, setFilterStatus] = useState('all')
+  const [notifications, setNotifications] = useState([])
+  const [contextMenu, setContextMenu] = useState({ visible: false, site: null, x: 0, y: 0 })
+
+  // Load sites data
+  const loadSitesData = useCallback(async () => {
+    try {
+      setLoading(true)
+      setError(null)
+      
+      const response = await fetch(`${getApiUrl()}/api/sites`)
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`)
+      }
+      
+      const data = await response.json()
+      setSites(data.sites || [])
+    } catch (err) {
+      console.error('Error loading sites:', err)
+      setError('Failed to load charging sites')
+      
+      // Fallback to demo data
+      const demoData = [
+        {
+          id: 1,
+          name: 'Ängelholm Station',
+          address: 'Åkerslundsgatan 46, Ängelholm',
+          coordinates: [56.2431, 12.8628],
+          connectors: 8,
+          maxPower: 150,
+          status: 'active',
+          utilization: 75,
+          revenue: 1250
+        },
+        {
+          id: 2,
+          name: 'Farhult Center',
+          address: 'Farhult, Ängelholm',
+          coordinates: [56.2500, 12.8700],
+          connectors: 4,
+          maxPower: 75,
+          status: 'active',
+          utilization: 60,
+          revenue: 890
+        },
+        {
+          id: 3,
+          name: 'Höganäs Port',
+          address: 'Höganäs, Sweden',
+          coordinates: [56.2000, 12.5500],
+          connectors: 6,
+          maxPower: 100,
+          status: 'maintenance',
+          utilization: 0,
+          revenue: 0
+        }
+      ]
+      setSites(demoData)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    loadSitesData()
+  }, [loadSitesData])
+
+  // Filter sites based on search and status
+  const filteredSites = useMemo(() => {
+    return sites.filter(site => {
+      const matchesSearch = site.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
+                           site.address.toLowerCase().includes(searchTerm.toLowerCase())
+      const matchesStatus = filterStatus === 'all' || site.status === filterStatus
+      return matchesSearch && matchesStatus
+    })
+  }, [sites, searchTerm, filterStatus])
+
+  // Handle site click
+  const handleSiteClick = useCallback((site) => {
+    setSelectedSite(site)
+    if (onSiteClick) {
+      onSiteClick(site)
+    }
+  }, [onSiteClick])
+
+  // Handle context menu
+  const handleContextMenu = useCallback((e, site) => {
+    e.preventDefault()
+    setContextMenu({
+      visible: true,
+      site,
+      x: e.clientX,
+      y: e.clientY
+    })
+  }, [])
+
+  // Close context menu
+  const closeContextMenu = useCallback(() => {
+    setContextMenu({ visible: false, site: null, x: 0, y: 0 })
+  }, [])
+
+  // Handle context menu actions
+  const handleContextMenuAction = useCallback(async (action, site) => {
+    try {
+      const response = await fetch(`${getApiUrl()}/api/sites/${site.id}/${action}`, {
+        method: 'POST'
+      })
+      
+      if (response.ok) {
+        setNotifications(prev => [...prev, {
+          id: Date.now(),
+          type: 'success',
+          message: `Site ${action} successful`
+        }])
+        loadSitesData()
+      } else {
+        throw new Error('Action failed')
+      }
+    } catch (err) {
+      setNotifications(prev => [...prev, {
+        id: Date.now(),
+        type: 'error',
+        message: `Failed to ${action} site`
+      }])
+    }
+    closeContextMenu()
+  }, [loadSitesData, closeContextMenu])
+
+  // Close notifications
+  const closeNotification = useCallback((id) => {
+    setNotifications(prev => prev.filter(n => n.id !== id))
+  }, [])
+
+  // Handle add new site
+  const handleAddSite = useCallback(() => {
+    setNotifications(prev => [...prev, {
+      id: Date.now(),
+      type: 'info',
+      message: 'Add new site functionality - coming soon!'
+    }])
+  }, [])
+
+  // Fit map to sites
+  const fitToSites = useCallback(() => {
+    if (filteredSites.length > 0) {
+      const bounds = filteredSites.map(site => site.coordinates)
+      window.fitToSites = bounds
+    }
+  }, [filteredSites])
+
+  if (loading) {
+    return (
+      <div className={`min-h-screen flex items-center justify-center ${isDark ? 'bg-slate-900' : 'bg-slate-50'}`}>
+        <div className="text-center">
+          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto mb-4"></div>
+          <p className={`text-lg ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>Loading Charging Sites...</p>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className={`min-h-screen transition-colors ${isDark ? 'bg-slate-900' : 'bg-slate-50'}`}>
+      {/* Status Awareness Bar */}
+      {notifications.length > 0 && (
+        <div className={`border-l-4 px-6 py-3 transition-colors ${
+          notifications.some(n => n.type === 'error') 
+            ? 'bg-red-50 border-red-400' 
+            : notifications.some(n => n.type === 'warning')
+            ? 'bg-yellow-50 border-yellow-400'
+            : 'bg-green-50 border-green-400'
+        }`}>
+          <div className="flex items-center justify-between">
+            <div className="flex items-center">
+              {notifications.some(n => n.type === 'error') ? (
+                <FiAlertTriangle className="w-5 h-5 text-red-400 mr-2" />
+              ) : notifications.some(n => n.type === 'warning') ? (
+                <FiBell className="w-5 h-5 text-yellow-400 mr-2" />
+              ) : (
+                <FiCheckCircle className="w-5 h-5 text-green-400 mr-2" />
+              )}
+              <span className="text-sm font-medium">
+                {notifications.length} notification{notifications.length > 1 ? 's' : ''}
+              </span>
+            </div>
+            <button
+              onClick={() => setNotifications([])}
+              className="text-gray-400 hover:text-gray-600"
+            >
+              <FiX className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Header */}
+      <div className={`border-b transition-colors ${isDark ? 'border-slate-700' : 'border-gray-200'}`}>
+        <div className="px-6 py-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h1 className={`text-3xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}>
+                Charging Sites
+              </h1>
+              <p className={`mt-1 text-sm ${isDark ? 'text-slate-400' : 'text-gray-600'}`}>
+                Manage and monitor your charging infrastructure
+              </p>
+            </div>
+            <div className="flex items-center space-x-3">
+              <button
+                onClick={handleAddSite}
+                className={`flex items-center px-4 py-2 rounded-lg border transition-colors ${
+                  isDark 
+                    ? 'bg-blue-600 border-blue-500 text-white hover:bg-blue-700' 
+                    : 'bg-blue-600 border-blue-500 text-white hover:bg-blue-700'
+                }`}
+                title="Add New Site"
+              >
+                <FiPlus className="w-4 h-4 mr-2" />
+                Add Site
+              </button>
+              <button
+                className={`p-2 rounded-lg border transition-colors ${
+                  isDark 
+                    ? 'bg-slate-800 border-slate-600 text-slate-300 hover:bg-slate-700' 
+                    : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+                }`}
+                title="More Options"
+              >
+                <FiMoreVertical className="w-4 h-4" />
+              </button>
+              <SettingsButton />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Controls */}
+      <div className={`border-b transition-colors ${isDark ? 'border-slate-700' : 'border-gray-200'}`}>
+        <div className="px-6 py-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center space-x-4">
+              {/* Search */}
+              <div className="relative">
+                <FiSearch className={`absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 ${
+                  isDark ? 'text-slate-400' : 'text-gray-400'
+                }`} />
+                <input
+                  type="text"
+                  placeholder="Search sites..."
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  className={`pl-10 pr-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                    isDark 
+                      ? 'bg-slate-800 border-slate-600 text-white placeholder-slate-400' 
+                      : 'bg-white border-gray-300 text-gray-900 placeholder-gray-500'
+                  }`}
+                />
+              </div>
+
+              {/* Filter */}
+              <select
+                value={filterStatus}
+                onChange={(e) => setFilterStatus(e.target.value)}
+                className={`px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                  isDark 
+                    ? 'bg-slate-800 border-slate-600 text-white' 
+                    : 'bg-white border-gray-300 text-gray-900'
+                }`}
+              >
+                <option value="all">All Status</option>
+                <option value="active">Active</option>
+                <option value="maintenance">Maintenance</option>
+                <option value="offline">Offline</option>
+              </select>
+
+              {/* Refresh */}
+              <button
+                onClick={loadSitesData}
+                className={`p-2 rounded-lg border transition-colors ${
+                  isDark 
+                    ? 'bg-slate-800 border-slate-600 text-slate-300 hover:bg-slate-700' 
+                    : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+                }`}
+                title="Refresh"
+              >
+                <FiRefreshCw className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center space-x-2">
+              {/* View Mode Toggle */}
+              <div className={`flex rounded-lg border transition-colors ${
+                isDark ? 'border-slate-600' : 'border-gray-300'
+              }`}>
+                <button
+                  onClick={() => setViewMode('grid')}
+                  className={`px-3 py-2 rounded-l-lg transition-colors ${
+                    viewMode === 'grid'
+                      ? isDark 
+                        ? 'bg-blue-600 text-white' 
+                        : 'bg-blue-600 text-white'
+                      : isDark 
+                        ? 'bg-slate-800 text-slate-300 hover:bg-slate-700' 
+                        : 'bg-white text-gray-700 hover:bg-gray-50'
+                  }`}
+                  title="Grid View"
+                >
+                  <FiGrid className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => setViewMode('list')}
+                  className={`px-3 py-2 transition-colors ${
+                    viewMode === 'list'
+                      ? isDark 
+                        ? 'bg-blue-600 text-white' 
+                        : 'bg-blue-600 text-white'
+                      : isDark 
+                        ? 'bg-slate-800 text-slate-300 hover:bg-slate-700' 
+                        : 'bg-white text-gray-700 hover:bg-gray-50'
+                  }`}
+                  title="List View"
+                >
+                  <FiList className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => setViewMode('map')}
+                  className={`px-3 py-2 rounded-r-lg transition-colors ${
+                    viewMode === 'map'
+                      ? isDark 
+                        ? 'bg-blue-600 text-white' 
+                        : 'bg-blue-600 text-white'
+                      : isDark 
+                        ? 'bg-slate-800 text-slate-300 hover:bg-slate-700' 
+                        : 'bg-white text-gray-700 hover:bg-gray-50'
+                  }`}
+                  title="Map View"
+                >
+                  <FiMap className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Content */}
+      <div className="flex-1">
+        {viewMode === 'map' ? (
+          <div className="h-[calc(100vh-200px)] relative">
+            <MapContainer
+              center={[56.2431, 12.8628]}
+              zoom={12}
+              className="h-full w-full"
+              zoomControl={false}
+            >
+              <TileLayer
+                url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                attribution="&copy; OpenStreetMap contributors"
+              />
+              <CustomZoomControl isDark={isDark} />
+              <FitToSites />
+              
+              {filteredSites.map((site) => (
+                <Marker
+                  key={site.id}
+                  position={site.coordinates}
+                  icon={new Icon({
+                    iconUrl: `https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-${site.status === 'active' ? 'green' : site.status === 'maintenance' ? 'orange' : 'red'}.png`,
+                    shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
+                    iconSize: [25, 41],
+                    iconAnchor: [12, 41],
+                    popupAnchor: [1, -34],
+                    shadowSize: [41, 41]
+                  })}
+                  eventHandlers={{
+                    click: () => handleSiteClick(site),
+                    contextmenu: (e) => handleContextMenu(e.originalEvent, site)
+                  }}
+                >
+                  <Popup>
+                    <div className="p-2">
+                      <h3 className="font-semibold text-gray-900">{site.name}</h3>
+                      <p className="text-sm text-gray-600">{site.address}</p>
+                      <div className="mt-2 space-y-1">
+                        <div className="flex items-center text-sm">
+                          <FiZap className="w-3 h-3 mr-1 text-blue-500" />
+                          <span>{site.connectors} connectors, {site.maxPower} kW</span>
+                        </div>
+                        <div className="flex items-center text-sm">
+                          <FiTrendingUp className="w-3 h-3 mr-1 text-green-500" />
+                          <span>{site.utilization}% utilization</span>
+                        </div>
+                        <div className="flex items-center text-sm">
+                          <FiDollarSign className="w-3 h-3 mr-1 text-yellow-500" />
+                          <span>SEK {site.revenue}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </Popup>
+                </Marker>
+              ))}
+            </MapContainer>
+            
+            {/* Fit to Sites Button */}
+            <button
+              onClick={fitToSites}
+              className={`absolute bottom-4 left-4 px-4 py-2 rounded-lg shadow-lg border transition-colors ${
+                isDark 
+                  ? 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700' 
+                  : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+              }`}
+            >
+              <FiTarget className="w-4 h-4 mr-2 inline" />
+              Fit to Sites
+            </button>
+          </div>
+        ) : viewMode === 'grid' ? (
+          <div className="p-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+              {filteredSites.map((site) => (
+                <div
+                  key={site.id}
+                  className={`rounded-lg shadow-md border transition-colors ${
+                    isDark 
+                      ? 'bg-slate-800 border-slate-700' 
+                      : 'bg-white border-gray-200'
+                  }`}
+                  onContextMenu={(e) => handleContextMenu(e, site)}
+                >
+                  <div className="p-6">
+                    <div className="flex items-center justify-between mb-4">
+                      <h3 className={`text-xl font-semibold ${isDark ? 'text-white' : 'text-gray-900'}`}>
+                        {site.name}
+                      </h3>
+                      <div className={`px-3 py-1 rounded-full text-sm font-medium ${
+                        site.status === 'active' 
+                          ? 'bg-green-100 text-green-800' 
+                          : site.status === 'maintenance'
+                          ? 'bg-yellow-100 text-yellow-800'
+                          : 'bg-red-100 text-red-800'
+                      }`}>
+                        {site.status}
+                      </div>
+                    </div>
+                    
+                    <div className="space-y-3">
+                      <div className="flex items-center text-gray-600">
+                        <FiMapPin className="w-4 h-4 mr-2" />
+                        <span className="text-sm">{site.address}</span>
+                      </div>
+                      
+                      <div className="flex items-center text-gray-600">
+                        <FiZap className="w-4 h-4 mr-2" />
+                        <span className="text-sm">{site.connectors} connectors, {site.maxPower} kW max</span>
+                      </div>
+                      
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-gray-600">
+                          <div className="flex items-center">
+                            <FiTrendingUp className="w-4 h-4 mr-2" />
+                            <span className="text-sm">Utilization</span>
+                          </div>
+                          <span className="text-sm font-medium">{site.utilization}%</span>
+                        </div>
+                        <div className={`w-full bg-gray-200 rounded-full h-2 ${
+                          isDark ? 'bg-slate-700' : 'bg-gray-200'
+                        }`}>
+                          <div 
+                            className={`h-2 rounded-full transition-all duration-300 ${
+                              site.utilization >= 80 ? 'bg-red-500' :
+                              site.utilization >= 60 ? 'bg-yellow-500' :
+                              site.utilization >= 40 ? 'bg-blue-500' : 'bg-green-500'
+                            }`}
+                            style={{ width: `${Math.min(site.utilization, 100)}%` }}
+                          ></div>
+                        </div>
+                      </div>
+                      
+                      <div className="flex items-center text-gray-600">
+                        <FiDollarSign className="w-4 h-4 mr-2" />
+                        <span className="text-sm">SEK {site.revenue} revenue</span>
+                      </div>
+                    </div>
+                    
+                    <div className="mt-4 pt-4 border-t border-gray-200">
+                      <button
+                        onClick={() => handleSiteClick(site)}
+                        className="w-full bg-blue-600 text-white py-2 px-4 rounded-lg hover:bg-blue-700 transition-colors"
+                      >
+                        View Details
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="p-6">
+            <div className="space-y-4">
+              {filteredSites.map((site) => (
+                <div
+                  key={site.id}
+                  className={`rounded-lg shadow-md border transition-colors ${
+                    isDark 
+                      ? 'bg-slate-800 border-slate-700' 
+                      : 'bg-white border-gray-200'
+                  }`}
+                  onContextMenu={(e) => handleContextMenu(e, site)}
+                >
+                  <div className="p-6">
+                    <div className="flex items-center justify-between">
+                      <div className="flex-1">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className={`text-xl font-semibold ${isDark ? 'text-white' : 'text-gray-900'}`}>
+                            {site.name}
+                          </h3>
+                          <div className={`px-3 py-1 rounded-full text-sm font-medium ${
+                            site.status === 'active' 
+                              ? 'bg-green-100 text-green-800' 
+                              : site.status === 'maintenance'
+                              ? 'bg-yellow-100 text-yellow-800'
+                              : 'bg-red-100 text-red-800'
+                          }`}>
+                            {site.status}
+                          </div>
+                        </div>
+                        
+                        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                          <div className="flex items-center text-gray-600">
+                            <FiMapPin className="w-4 h-4 mr-2" />
+                            <span className="text-sm">{site.address}</span>
+                          </div>
+                          
+                          <div className="flex items-center text-gray-600">
+                            <FiZap className="w-4 h-4 mr-2" />
+                            <span className="text-sm">{site.connectors} connectors, {site.maxPower} kW</span>
+                          </div>
+                          
+                          <div className="flex items-center text-gray-600">
+                            <FiDollarSign className="w-4 h-4 mr-2" />
+                            <span className="text-sm">SEK {site.revenue}</span>
+                          </div>
+                          
+                          <div className="flex items-center">
+                            <button
+                              onClick={() => handleSiteClick(site)}
+                              className="bg-blue-600 text-white py-1 px-3 rounded-lg hover:bg-blue-700 transition-colors text-sm"
+                            >
+                              View Details
+                            </button>
+                          </div>
+                        </div>
+                        
+                        <div className="mt-3">
+                          <div className="flex items-center justify-between text-gray-600 mb-1">
+                            <div className="flex items-center">
+                              <FiTrendingUp className="w-4 h-4 mr-2" />
+                              <span className="text-sm">Utilization</span>
+                            </div>
+                            <span className="text-sm font-medium">{site.utilization}%</span>
+                          </div>
+                          <div className={`w-full bg-gray-200 rounded-full h-2 ${
+                            isDark ? 'bg-slate-700' : 'bg-gray-200'
+                          }`}>
+                            <div 
+                              className={`h-2 rounded-full transition-all duration-300 ${
+                                site.utilization >= 80 ? 'bg-red-500' :
+                                site.utilization >= 60 ? 'bg-yellow-500' :
+                                site.utilization >= 40 ? 'bg-blue-500' : 'bg-green-500'
+                              }`}
+                              style={{ width: `${Math.min(site.utilization, 100)}%` }}
+                            ></div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Context Menu */}
+      {contextMenu.visible && (
+        <div
+          className="fixed z-50 bg-white border border-gray-200 rounded-lg shadow-lg py-1 min-w-[150px]"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onMouseLeave={closeContextMenu}
+        >
+          <button
+            onClick={() => handleContextMenuAction('activate', contextMenu.site)}
+            className="w-full px-4 py-2 text-left text-sm hover:bg-gray-100 transition-colors"
+          >
+            <FiCheckCircle className="w-4 h-4 inline mr-2" />
+            Set Active
+          </button>
+          <button
+            onClick={() => handleContextMenuAction('maintenance', contextMenu.site)}
+            className="w-full px-4 py-2 text-left text-sm hover:bg-gray-100 transition-colors"
+          >
+            <FiTool className="w-4 h-4 inline mr-2" />
+            Set Maintenance
+          </button>
+        </div>
+      )}
+
+      {/* Site Detail Modal */}
+      {selectedSite && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+          <div className={`rounded-lg p-6 max-w-md w-full mx-4 ${
+            isDark ? 'bg-slate-800' : 'bg-white'
+          }`}>
+            <div className="flex justify-between items-center mb-4">
+              <h2 className={`text-2xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}>
+                {selectedSite.name}
+              </h2>
+              <button
+                onClick={() => setSelectedSite(null)}
+                className="text-gray-400 hover:text-gray-600"
+              >
+                <FiX className="w-6 h-6" />
+              </button>
+            </div>
+            
+            <div className="space-y-4">
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${
+                  isDark ? 'text-slate-300' : 'text-gray-700'
+                }`}>Address</label>
+                <p className={`${isDark ? 'text-slate-200' : 'text-gray-900'}`}>
+                  {selectedSite.address}
+                </p>
+              </div>
+              
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${
+                  isDark ? 'text-slate-300' : 'text-gray-700'
+                }`}>Connectors</label>
+                <p className={`${isDark ? 'text-slate-200' : 'text-gray-900'}`}>
+                  {selectedSite.connectors} available
+                </p>
+              </div>
+              
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${
+                  isDark ? 'text-slate-300' : 'text-gray-700'
+                }`}>Max Power</label>
+                <p className={`${isDark ? 'text-slate-200' : 'text-gray-900'}`}>
+                  {selectedSite.maxPower} kW
+                </p>
+              </div>
+              
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${
+                  isDark ? 'text-slate-300' : 'text-gray-700'
+                }`}>Status</label>
+                <div className={`inline-flex items-center px-3 py-1 rounded-full text-sm font-medium ${
+                  selectedSite.status === 'active' 
+                    ? 'bg-green-100 text-green-800' 
+                    : selectedSite.status === 'maintenance'
+                    ? 'bg-yellow-100 text-yellow-800'
+                    : 'bg-red-100 text-red-800'
+                }`}>
+                  {selectedSite.status === 'active' ? (
+                    <>
+                      <FiCheckCircle className="w-4 h-4 mr-1" />
+                      Active
+                    </>
+                  ) : selectedSite.status === 'maintenance' ? (
+                    <>
+                      <FiTool className="w-4 h-4 mr-1" />
+                      Maintenance
+                    </>
+                  ) : (
+                    <>
+                      <FiAlertTriangle className="w-4 h-4 mr-1" />
+                      Offline
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

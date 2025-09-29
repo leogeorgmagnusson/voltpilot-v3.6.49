@@ -1,0 +1,36 @@
+{
+  "name": "voltpilot-simulator",
+  "version": "3.6.49",
+  "description": "VoltPilot OCPP Charging Station Management System with Virtual Charge Point Simulators",
+  "scripts": {
+    "start": "docker-compose -f docker-compose.simulator.yml up -d",
+    "start:dev": "docker-compose -f docker-compose.simulator.yml up",
+    "stop": "docker-compose -f docker-compose.simulator.yml down",
+    "logs": "docker-compose -f docker-compose.simulator.yml logs -f",
+    "vcp:start": "docker-compose -f docker-compose.vcp-only.yml up -d",
+    "vcp:stop": "docker-compose -f docker-compose.vcp-only.yml down",
+    "vcp:logs": "docker-compose -f docker-compose.vcp-only.yml logs -f",
+    "simulators": "./scripts/start-simulators.sh",
+    "simulators:5": "./scripts/start-simulators.sh 5",
+    "simulators:10": "./scripts/start-simulators.sh 10",
+    "simulators:stop": "pkill -f 'node index_.*\\.ts'",
+    "backend": "cd backend && npm start",
+    "frontend": "cd frontend && npm run dev",
+    "setup": "./setup-database.sh",
+    "health": "curl -f http://localhost:3001/health || exit 1"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  },
+  "keywords": [
+    "ocpp",
+    "charging",
+    "ev",
+    "simulator",
+    "csms",
+    "electric-vehicle",
+    "charging-station"
+  ],
+  "author": "VoltPilot Team",
+  "license": "MIT"
+}

@@ -18,8 +18,7 @@ export const UserProvider = ({ children }) => {
     chargeVisionSettings: true,
     sessionsSettings: true,
     smartChargingSettings: true,
-    vehiclesSettings: true,
-    simulatorSettings: true
+    vehiclesSettings: true
   })
 
   useEffect(() => {
@@ -48,8 +47,7 @@ export const UserProvider = ({ children }) => {
       chargeVisionSettings: true,
       sessionsSettings: true,
       smartChargingSettings: true,
-      vehiclesSettings: true,
-      simulatorSettings: true
+      vehiclesSettings: true
     }
     setPermissions(defaultPermissions)
     localStorage.setItem('userPermissions', JSON.stringify(defaultPermissions))

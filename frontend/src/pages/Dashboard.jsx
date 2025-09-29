@@ -28,19 +28,20 @@ export default function Dashboard() {
   const [hasRealData, setHasRealData] = useState(false)
   const [showNetworkModal, setShowNetworkModal] = useState(false)
   const [networkData, setNetworkData] = useState(null)
-  const [sessionsLoading, setSessionsLoading] = useState(true)
+  const [sessionsLoading, setSessionsLoading] = useState(false)
   const { isDark } = useTheme()
   const { hasPermission } = useUser()
   
-  // Dashboard settings
-  const [settings, setSettings] = useState({
-    autoRefresh: true,
-    refreshInterval: 30, // seconds
-    showDetailedMetrics: true,
-    defaultUtilizationView: 'days',
-    enableNotifications: true,
+      // Dashboard settings
+      const [settings, setSettings] = useState({
+        autoRefresh: true,
+        refreshInterval: 2, // seconds - real-time updates
+        showDetailedMetrics: true,
+        defaultUtilizationView: 'days',
+        enableNotifications: true,
     // Top row KPI widgets
     showActiveSessions: true,
+    showCurrentPower: true,
     showPeakPower: true,
     showAvgPower: true,
     showRevenue: true,
@@ -73,7 +74,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     fetchDashboardData()
-    fetchHistoricalSessions()
+    fetchHistoricalSessions(true) // Show loading on initial load
     
     // Only auto-refresh if enabled and user is active
     if (settings.autoRefresh) {
@@ -81,7 +82,7 @@ export default function Dashboard() {
         // Only refresh if page is visible and user is active
         if (document.visibilityState === 'visible') {
       fetchDashboardData()
-      fetchHistoricalSessions()
+      fetchHistoricalSessions(false) // Don't show loading on auto-refresh
         }
       }, settings.refreshInterval * 1000) // Use user-configurable interval (default 30s)
     return () => clearInterval(interval)
@@ -124,52 +125,25 @@ export default function Dashboard() {
       const response = await fetch(getApiUrl('/api/dashboard/summary'))
       const data = await response.json()
       
-      // Only update if data has actually changed to prevent unnecessary re-renders
-      setDashboardData(prevData => {
-        if (prevData && JSON.stringify(prevData) === JSON.stringify(data)) {
-          return prevData // No change, keep existing data
-        }
-        return data // Data changed, update
-      })
+      // Always update the data to ensure live updates
+      setDashboardData(data)
     } catch (error) {
-      console.log('Backend not available, using demo data')
-      // Use demo data if backend is not available
-      const demoData = {
+      console.error('Failed to fetch dashboard data:', error)
+      // Set empty data for production
+      setDashboardData({
         kpis: [
-          { label: 'Total Energy', value: '217,602 kWh' },
-          { label: 'Active Sessions', value: '4' },
-          { label: 'Total Power', value: '275 kW' },
-          { label: 'Connectors', value: '8/8' },
-          { label: 'Uptime', value: '99.8%' },
-          { label: 'Revenue', value: '€2,847' },
-          { label: 'Efficiency', value: '94.2%' }
+          { label: 'Total Energy', value: '0 kWh' },
+          { label: 'Active Sessions', value: '0' },
+          { label: 'Total Power', value: '0 kW' },
+          { label: 'Connectors', value: '0/0' },
+          { label: 'Uptime', value: '0%' },
+          { label: 'Revenue', value: '€0' },
+          { label: 'Efficiency', value: '0%' }
         ],
-        power: [
-          { power: 150, time: '14:00' },
-          { power: 275, time: '14:15' },
-          { power: 208, time: '14:30' },
-          { power: 191, time: '14:45' },
-          { power: 275, time: '15:00' }
-        ],
-        utilization: [
-          { percent: 85, time: '14:00' },
-          { percent: 92, time: '14:15' },
-          { percent: 78, time: '14:30' },
-          { percent: 71, time: '14:45' },
-          { percent: 89, time: '15:00' }
-        ],
-        connectorStatus: [
-          { status: 'charging', connectorId: 1 },
-          { status: 'charging', connectorId: 2 },
-          { status: 'charging', connectorId: 3 },
-          { status: 'charging', connectorId: 4 },
-          { status: 'available', connectorId: 5 },
-          { status: 'available', connectorId: 6 },
-          { status: 'available', connectorId: 7 },
-          { status: 'available', connectorId: 8 }
-        ]
-      }
-      setDashboardData(demoData)
+        power: [],
+        utilization: [],
+        connectorStatus: []
+      })
     }
   }
 
@@ -205,22 +179,32 @@ export default function Dashboard() {
   }
   
   const powerStats = calculatePowerFromSessions()
-  const avgPower = powerStats.avgPower
-  const peakPower = powerStats.peakPower
+  
+  // Get power values from dashboard KPIs (backend data) instead of calculating from sessions
+  const getKpiValue = (label) => {
+    if (!dashboardData?.kpis) return 0
+    const kpi = dashboardData.kpis.find(k => k.label === label)
+    return kpi ? parseFloat(kpi.value.replace(/[^\d.-]/g, '')) : 0
+  }
+  
+  const avgPower = getKpiValue('Avg Power')
+  const peakPower = getKpiValue('Peak Power')
+  const totalPower = getKpiValue('Total Power')
 
   // Fetch historical sessions data
-  const fetchHistoricalSessions = async () => {
+  const fetchHistoricalSessions = async (showLoading = false) => {
     try {
-      setSessionsLoading(true)
+      if (showLoading) {
+        setSessionsLoading(true)
+      }
       // Use the regular sessions endpoint and filter for completed/stopped sessions
       const response = await fetch(getApiUrl('/api/sessions?limit=1000'))
       const data = await response.json()
       console.log('All sessions received:', data.sessions?.length || 0, 'sessions')
-      console.log('Sample session:', data.sessions?.[0])
       
       // Filter for completed and stopped sessions only
       let historicalSessions = (data.sessions || []).filter(session => 
-        session.status === 'completed' || session.status === 'stopped'
+        session.status === 'Completed' || session.status === 'Stopped'
       )
       
       // Add realistic meter data to sessions for revenue calculation
@@ -251,9 +235,8 @@ export default function Dashboard() {
       
       console.log('Historical sessions (completed/stopped):', historicalSessions.length, 'sessions')
       console.log('Session statuses found:', [...new Set((data.sessions || []).map(s => s.status))])
-      console.log('Sample historical sessions with meter data:', historicalSessions.slice(0, 3))
       
-      // Only update if we have sessions, otherwise keep existing data (including demo data)
+      // Only update if we have sessions, otherwise keep existing data
       if (historicalSessions.length > 0) {
         setHistoricalSessions(historicalSessions)
         setHasRealData(true)
@@ -262,52 +245,9 @@ export default function Dashboard() {
         setHasRealData(false)
       }
     } catch (error) {
-      console.log('Backend not available, creating demo historical sessions')
-      
-      // Create demo historical sessions for the last few days
-      const demoHistoricalSessions = []
-      const today = new Date()
-      
-      // Create sessions for the last 7 days
-      for (let dayOffset = 6; dayOffset >= 0; dayOffset--) {
-        const sessionDate = new Date(today)
-        sessionDate.setDate(sessionDate.getDate() - dayOffset)
-        
-        // Create 3-8 sessions per day
-        const sessionsPerDay = 3 + Math.floor(Math.random() * 6)
-        
-        for (let i = 0; i < sessionsPerDay; i++) {
-          // Random start time during the day
-          const startHour = 6 + Math.floor(Math.random() * 16) // 6 AM to 10 PM
-          const startMinute = Math.floor(Math.random() * 60)
-          
-          const startTime = new Date(sessionDate)
-          startTime.setHours(startHour, startMinute, 0, 0)
-          
-          // Session duration: 1-4 hours
-          const durationHours = 1 + Math.random() * 3
-          const stopTime = new Date(startTime.getTime() + durationHours * 60 * 60 * 1000)
-          
-          // Generate realistic energy consumption
-          const energyConsumed = 10 + Math.random() * 40 // 10-50 kWh
-          const meterStart = Math.floor(Math.random() * 100000)
-          const meterStop = meterStart + Math.floor(energyConsumed * 1000)
-          
-          demoHistoricalSessions.push({
-            id: `demo-${dayOffset}-${i}`,
-            startTime: startTime.toISOString(),
-            stopTime: stopTime.toISOString(),
-            status: 'completed',
-            meterStart,
-            meterStop,
-            connectorId: Math.floor(Math.random() * 18) + 1,
-            vehicleId: `DEMO-${Math.floor(Math.random() * 1000)}`
-          })
-        }
-      }
-      
-      console.log('Created demo historical sessions:', demoHistoricalSessions.length)
-      setHistoricalSessions(demoHistoricalSessions)
+      console.error('Failed to fetch historical sessions:', error)
+      // Set empty data for production
+      setHistoricalSessions([])
     } finally {
       setSessionsLoading(false)
     }
@@ -348,7 +288,7 @@ export default function Dashboard() {
         const endTime = new Date(session.endTime)
         const sessionDuration = (endTime - startTime) / (1000 * 60 * 60) // Convert to hours
         totalChargingTime += sessionDuration
-        totalEnergy += session.energyDelivered || 0
+        totalEnergy += session.currentMeterValue || 0
       })
       
       // Calculate utilization rate using the formula
@@ -398,7 +338,7 @@ export default function Dashboard() {
         utilizationRate: Math.round(utilizationRate * 10) / 10,
         activeStalls,
         totalStalls: 8,
-        sessions: Math.floor(Math.random() * 8) + 1
+        sessions: 0
       })
     }
     return hours
@@ -687,8 +627,8 @@ export default function Dashboard() {
   // Create power series from real session data
   const powerSeries = useMemo(() => {
     if (!historicalSessions || historicalSessions.length === 0) {
-      // Fallback to demo data if no real data
-      return power.map(p => ({ time: p.time, power: p.power }))
+      // Return empty data for production
+      return []
     }
     
     // Create hourly power consumption from session data
@@ -771,47 +711,7 @@ export default function Dashboard() {
     }
   }
 
-  // Create stable demo data that won't be overwritten
-  const demoSessions = useMemo(() => {
-    const today = new Date()
-    const sessions = []
-    
-    // Create demo sessions for the last 7 days with fixed amounts for testing
-    for (let i = 6; i >= 0; i--) {
-      const sessionDate = new Date(today)
-      sessionDate.setDate(sessionDate.getDate() - i)
-      
-      // Create 2 sessions per day with fixed energy consumption for testing
-      for (let j = 0; j < 2; j++) {
-        const startTime = new Date(sessionDate)
-        startTime.setHours(8 + j * 8, 0, 0, 0) // 8 AM and 4 PM
-        
-        const durationHours = 2 // Fixed 2 hours
-        const endTime = new Date(startTime.getTime() + durationHours * 60 * 60 * 1000)
-        
-        // Fixed energy consumption for testing (30 kWh)
-        const energyKwh = 30
-        const meterStart = 100 + (i * 10) + (j * 5) // Start with reasonable kWh values
-        const meterStop = meterStart + energyKwh
-        
-        sessions.push({
-          id: `demo-${i}-${j}`,
-          startTime: startTime.toISOString(),
-          stopTime: endTime.toISOString(),
-          status: 'completed',
-          meterStart,
-          meterStop,
-          connectorId: (j % 4) + 1,
-          vehicleId: `DEMO-${String.fromCharCode(65 + j)}${String(i).padStart(2, '0')}`
-        })
-      }
-    }
-    
-    console.log('Demo sessions created:', sessions.length)
-    console.log('Demo session dates:', sessions.map(s => new Date(s.startTime).toISOString().split('T')[0]))
-    
-    return sessions
-  }, []) // Empty dependency array - only create once
+  // Use real session data from API
 
   // Calculate revenue based on actual historical sessions
   const revenueSeries = useMemo(() => {
@@ -845,11 +745,11 @@ export default function Dashboard() {
     
     console.log('Processing historical sessions:', historicalSessions?.length || 0)
     
-    // Use real data if available, otherwise use stable demo data
-    let sessionsToProcess = hasRealData && historicalSessions?.length > 0 ? historicalSessions : demoSessions
+    // Use real data only
+    let sessionsToProcess = historicalSessions?.length > 0 ? historicalSessions : []
     
-    if (!hasRealData) {
-      console.log('Using stable demo data:', demoSessions.length, 'sessions')
+    if (sessionsToProcess.length === 0) {
+      console.log('No historical sessions available')
     }
     
     if (sessionsToProcess && sessionsToProcess.length > 0) {
@@ -876,8 +776,8 @@ export default function Dashboard() {
           }
         }
         
-        // Use totalEnergy from session data (more reliable than meter values)
-        const kwhTotal = session.totalEnergy || 0
+        // Use currentMeterValue from session data (energy consumed in kWh)
+        const kwhTotal = session.currentMeterValue || 0
         
         console.log(`Session ${index}: kWh calculated: ${kwhTotal}`)
         
@@ -957,47 +857,15 @@ export default function Dashboard() {
     console.log('Days with sessions:', result.filter(day => day.sessions > 0).length)
     console.log('Total sessions:', result.reduce((sum, day) => sum + day.sessions, 0))
     console.log('Total revenue (SEK):', result[result.length - 1]?.revenue || 0)
-    console.log('Sample revenue data:', result.slice(0, 5))
     
-    // Final fallback - if still no data, create basic demo
+    // Return empty data if no real data available
     if (result.length === 0 || result.every(day => day.totalRevenue === 0)) {
-      console.log('Creating final fallback demo data')
-      const today = new Date()
-      const fallbackData = []
-      let cumulativeRevenue = 0
-      
-      for (let i = 29; i >= 0; i--) {
-        const date = new Date(today)
-        date.setDate(date.getDate() - i)
-        const dateKey = date.toISOString().split('T')[0]
-        
-        // Create some revenue for the last 3 days
-        const hasRevenue = i < 3
-        const dailyRevenueAmount = hasRevenue ? 150 + Math.random() * 200 : 0 // SEK 150-350
-        const sessions = hasRevenue ? 2 + Math.floor(Math.random() * 4) : 0
-        const kwh = hasRevenue ? 20 + Math.random() * 30 : 0
-        
-        cumulativeRevenue += dailyRevenueAmount
-        
-        fallbackData.push({
-          date: dateKey,
-          revenue: +cumulativeRevenue.toFixed(2),
-          dailyRevenue: +dailyRevenueAmount.toFixed(2),
-          totalKwh: kwh,
-          sessions: sessions,
-          periodBreakdown: hasRevenue ? {
-            'Dag': { revenue: dailyRevenueAmount * 0.6, kwh: kwh * 0.6 },
-            'Peak': { revenue: dailyRevenueAmount * 0.4, kwh: kwh * 0.4 }
-          } : {}
-        })
-      }
-      
-      console.log('Fallback data created:', fallbackData.length, 'days')
-      return fallbackData
+      console.log('No real data available, returning empty dataset')
+      return []
     }
     
     return result
-  }, [historicalSessions, hasRealData, demoSessions])
+  }, [historicalSessions, hasRealData])
 
   // Calculate revenue statistics
   const revenueStats = useMemo(() => {
@@ -1040,6 +908,13 @@ export default function Dashboard() {
       icon: <FiBatteryCharging className='h-5 w-5'/>,
         gradient: 'from-fuchsia-500 to-pink-500',
         settingKey: 'showActiveSessions'
+    },
+    {
+      label: 'Current Power',
+      value: `${getKpiValue('Current Power').toFixed(1)} kW`,
+      icon: <FiZap className='h-5 w-5'/>,
+        gradient: 'from-blue-500 to-cyan-500',
+        settingKey: 'showCurrentPower'
     },
     {
       label: 'Peak Power',
@@ -1139,7 +1014,7 @@ export default function Dashboard() {
       </div>
 
       {/* KPI Cards */}
-      <div className='grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-4 mb-6'>
+      <div className='grid grid-cols-2 md:grid-cols-3 lg:grid-cols-8 gap-4 mb-6'>
         {cards.map((card, idx) => (
           <div key={idx} className={`rounded-2xl p-4 shadow-sm relative overflow-hidden border transition-colors ${
             isDark 
@@ -1261,7 +1136,7 @@ export default function Dashboard() {
                 <div className={`text-lg font-bold transition-colors ${
                   isDark ? 'text-orange-400' : 'text-orange-600'
                 }`}>
-                  {historicalSessions.reduce((sum, session) => sum + (session.totalEnergy || 0), 0).toFixed(1)} kWh
+                  {historicalSessions.reduce((sum, session) => sum + (session.currentMeterValue || 0), 0).toFixed(1)} kWh
                 </div>
                 <div className={`text-xs transition-colors ${
                   isDark ? 'text-slate-400' : 'text-gray-600'
@@ -1654,7 +1529,7 @@ export default function Dashboard() {
             <div className='flex items-center justify-between'>
               <div className={`flex items-center gap-2 transition-colors ${
                 isDark ? 'text-slate-300' : 'text-gray-700'
-              }`}><span className='h-2 w-2 rounded-full bg-yellow-400'></span> Demo Site</div>
+              }`}><span className='h-2 w-2 rounded-full bg-green-400'></span> Production Site</div>
               <div className={`font-semibold transition-colors ${
                 isDark ? 'text-white' : 'text-gray-900'
               }`}>#1</div>
