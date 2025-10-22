@@ -1,0 +1,597 @@
+version: '3.8'
+
+services:
+  simulator-1:
+    image: node:20-alpine
+    container_name: sim-001
+    working_dir: /app
+    command: >
+      sh -c "
+        npm install ws &&
+        node -e \"
+          const WebSocket = require('ws');
+          const chargerId = 'SIM-001';
+          const csmsUrl = 'ws://host.docker.internal:3001/ocpp/' + chargerId;
+          
+          console.log('🚀 Starting simulator for ' + chargerId);
+          
+          const ws = new WebSocket(csmsUrl, 'ocpp1.6');
+          
+          ws.on('open', () => {
+            console.log('✅ Connected to CSMS for ' + chargerId);
+            
+            // Send BootNotification
+            const bootNotification = {
+              messageTypeId: 2,
+              uniqueId: 'boot-' + Date.now(),
+              action: 'BootNotification',
+              payload: {
+                chargePointVendor: 'Solidstudio',
+                chargePointModel: 'VirtualChargePoint',
+                chargePointSerialNumber: chargerId + '-SERIAL',
+                chargeBoxSerialNumber: chargerId + '-BOX',
+                firmwareVersion: '1.0.0',
+                iccid: '',
+                imsi: '',
+                meterType: 'AC',
+                meterSerialNumber: chargerId + '-METER'
+              }
+            };
+            
+            console.log('📤 Sending BootNotification for ' + chargerId);
+            ws.send(JSON.stringify(bootNotification));
+            
+            // Start charging session after 5 seconds
+            setTimeout(() => {
+              startChargingSession();
+            }, 5000);
+          });
+          
+          let transactionId = 1;
+          let meterValue = 0;
+          let isCharging = false;
+          
+          function startChargingSession() {
+            if (isCharging) return;
+            
+            isCharging = true;
+            console.log('🔌 Starting charging session for ' + chargerId);
+            
+            // Send StatusNotification - Charging
+            const statusNotification = {
+              messageTypeId: 2,
+              uniqueId: 'status-charging-' + Date.now(),
+              action: 'StatusNotification',
+              payload: {
+                connectorId: 1,
+                errorCode: 'NoError',
+                status: 'Charging'
+              }
+            };
+            console.log('📤 Sending StatusNotification (Charging) for ' + chargerId);
+            ws.send(JSON.stringify(statusNotification));
+            
+            // Send StartTransaction
+            const startTransaction = {
+              messageTypeId: 2,
+              uniqueId: 'start-' + Date.now(),
+              action: 'StartTransaction',
+              payload: {
+                connectorId: 1,
+                idTag: 'TEST-TAG',
+                meterStart: 0,
+                timestamp: new Date().toISOString()
+              }
+            };
+            console.log('📤 Sending StartTransaction for ' + chargerId);
+            ws.send(JSON.stringify(startTransaction));
+            
+            // Send meter values every 10 seconds
+            const meterInterval = setInterval(() => {
+              if (!isCharging) {
+                clearInterval(meterInterval);
+                return;
+              }
+              
+              meterValue += Math.random() * 0.5;
+              
+              const meterValues = {
+                messageTypeId: 2,
+                uniqueId: 'meter-' + Date.now(),
+                action: 'MeterValues',
+                payload: {
+                  connectorId: 1,
+                  transactionId: transactionId,
+                  meterValue: [{
+                    timestamp: new Date().toISOString(),
+                    sampledValue: [{
+                      value: meterValue.toFixed(3),
+                      context: 'Sample.Periodic',
+                      format: 'Raw',
+                      measurand: 'Energy.Active.Import.Register',
+                      phase: 'L1',
+                      location: 'Outlet',
+                      unit: 'kWh'
+                    }]
+                  }]
+                }
+              };
+              console.log('📤 Sending MeterValues for ' + chargerId + ': ' + meterValue.toFixed(3) + ' kWh');
+              ws.send(JSON.stringify(meterValues));
+            }, 10000);
+            
+            // Stop charging after 3 minutes
+            setTimeout(() => {
+              if (isCharging) {
+                stopChargingSession();
+              }
+            }, 180000);
+          }
+          
+          function stopChargingSession() {
+            if (!isCharging) return;
+            
+            isCharging = false;
+            console.log('🔌 Stopping charging session for ' + chargerId);
+            
+            // Send StopTransaction
+            const stopTransaction = {
+              messageTypeId: 2,
+              uniqueId: 'stop-' + Date.now(),
+              action: 'StopTransaction',
+              payload: {
+                transactionId: transactionId,
+                timestamp: new Date().toISOString(),
+                meterStop: meterValue,
+                reason: 'EVDisconnected'
+              }
+            };
+            console.log('📤 Sending StopTransaction for ' + chargerId);
+            ws.send(JSON.stringify(stopTransaction));
+            
+            // Send StatusNotification - Available
+            setTimeout(() => {
+              const statusNotification = {
+                messageTypeId: 2,
+                uniqueId: 'status-available-' + Date.now(),
+                action: 'StatusNotification',
+                payload: {
+                  connectorId: 1,
+                  errorCode: 'NoError',
+                  status: 'Available'
+                }
+              };
+              console.log('📤 Sending StatusNotification (Available) for ' + chargerId);
+              ws.send(JSON.stringify(statusNotification));
+              
+              // Start a new session after 15 seconds
+              setTimeout(() => {
+                transactionId++;
+                meterValue = 0;
+                startChargingSession();
+              }, 15000);
+            }, 2000);
+          }
+          
+          ws.on('error', (error) => {
+            console.error('❌ WebSocket error for ' + chargerId + ':', error);
+          });
+          
+          ws.on('close', () => {
+            console.log('🔌 Connection closed for ' + chargerId);
+            // Try to reconnect after 10 seconds
+            setTimeout(() => {
+              console.log('🔄 Attempting to reconnect ' + chargerId + '...');
+              process.exit(0);
+            }, 10000);
+          });
+          
+          // Keep the process alive
+          process.on('SIGINT', () => {
+            console.log('🛑 Shutting down simulator for ' + chargerId);
+            ws.close();
+            process.exit(0);
+          });
+        \"
+      "
+    networks:
+      - default
+    restart: unless-stopped
+
+  simulator-2:
+    image: node:20-alpine
+    container_name: sim-002
+    working_dir: /app
+    command: >
+      sh -c "
+        npm install ws &&
+        node -e \"
+          const WebSocket = require('ws');
+          const chargerId = 'SIM-002';
+          const csmsUrl = 'ws://host.docker.internal:3001/ocpp/' + chargerId;
+          
+          console.log('🚀 Starting simulator for ' + chargerId);
+          
+          const ws = new WebSocket(csmsUrl, 'ocpp1.6');
+          
+          ws.on('open', () => {
+            console.log('✅ Connected to CSMS for ' + chargerId);
+            
+            // Send BootNotification
+            const bootNotification = {
+              messageTypeId: 2,
+              uniqueId: 'boot-' + Date.now(),
+              action: 'BootNotification',
+              payload: {
+                chargePointVendor: 'Solidstudio',
+                chargePointModel: 'VirtualChargePoint',
+                chargePointSerialNumber: chargerId + '-SERIAL',
+                chargeBoxSerialNumber: chargerId + '-BOX',
+                firmwareVersion: '1.0.0',
+                iccid: '',
+                imsi: '',
+                meterType: 'AC',
+                meterSerialNumber: chargerId + '-METER'
+              }
+            };
+            
+            console.log('📤 Sending BootNotification for ' + chargerId);
+            ws.send(JSON.stringify(bootNotification));
+            
+            // Start charging session after 8 seconds
+            setTimeout(() => {
+              startChargingSession();
+            }, 8000);
+          });
+          
+          let transactionId = 1;
+          let meterValue = 0;
+          let isCharging = false;
+          
+          function startChargingSession() {
+            if (isCharging) return;
+            
+            isCharging = true;
+            console.log('🔌 Starting charging session for ' + chargerId);
+            
+            // Send StatusNotification - Charging
+            const statusNotification = {
+              messageTypeId: 2,
+              uniqueId: 'status-charging-' + Date.now(),
+              action: 'StatusNotification',
+              payload: {
+                connectorId: 1,
+                errorCode: 'NoError',
+                status: 'Charging'
+              }
+            };
+            console.log('📤 Sending StatusNotification (Charging) for ' + chargerId);
+            ws.send(JSON.stringify(statusNotification));
+            
+            // Send StartTransaction
+            const startTransaction = {
+              messageTypeId: 2,
+              uniqueId: 'start-' + Date.now(),
+              action: 'StartTransaction',
+              payload: {
+                connectorId: 1,
+                idTag: 'TEST-TAG',
+                meterStart: 0,
+                timestamp: new Date().toISOString()
+              }
+            };
+            console.log('📤 Sending StartTransaction for ' + chargerId);
+            ws.send(JSON.stringify(startTransaction));
+            
+            // Send meter values every 10 seconds
+            const meterInterval = setInterval(() => {
+              if (!isCharging) {
+                clearInterval(meterInterval);
+                return;
+              }
+              
+              meterValue += Math.random() * 0.3;
+              
+              const meterValues = {
+                messageTypeId: 2,
+                uniqueId: 'meter-' + Date.now(),
+                action: 'MeterValues',
+                payload: {
+                  connectorId: 1,
+                  transactionId: transactionId,
+                  meterValue: [{
+                    timestamp: new Date().toISOString(),
+                    sampledValue: [{
+                      value: meterValue.toFixed(3),
+                      context: 'Sample.Periodic',
+                      format: 'Raw',
+                      measurand: 'Energy.Active.Import.Register',
+                      phase: 'L1',
+                      location: 'Outlet',
+                      unit: 'kWh'
+                    }]
+                  }]
+                }
+              };
+              console.log('📤 Sending MeterValues for ' + chargerId + ': ' + meterValue.toFixed(3) + ' kWh');
+              ws.send(JSON.stringify(meterValues));
+            }, 10000);
+            
+            // Stop charging after 4 minutes
+            setTimeout(() => {
+              if (isCharging) {
+                stopChargingSession();
+              }
+            }, 240000);
+          }
+          
+          function stopChargingSession() {
+            if (!isCharging) return;
+            
+            isCharging = false;
+            console.log('🔌 Stopping charging session for ' + chargerId);
+            
+            // Send StopTransaction
+            const stopTransaction = {
+              messageTypeId: 2,
+              uniqueId: 'stop-' + Date.now(),
+              action: 'StopTransaction',
+              payload: {
+                transactionId: transactionId,
+                timestamp: new Date().toISOString(),
+                meterStop: meterValue,
+                reason: 'EVDisconnected'
+              }
+            };
+            console.log('📤 Sending StopTransaction for ' + chargerId);
+            ws.send(JSON.stringify(stopTransaction));
+            
+            // Send StatusNotification - Available
+            setTimeout(() => {
+              const statusNotification = {
+                messageTypeId: 2,
+                uniqueId: 'status-available-' + Date.now(),
+                action: 'StatusNotification',
+                payload: {
+                  connectorId: 1,
+                  errorCode: 'NoError',
+                  status: 'Available'
+                }
+              };
+              console.log('📤 Sending StatusNotification (Available) for ' + chargerId);
+              ws.send(JSON.stringify(statusNotification));
+              
+              // Start a new session after 20 seconds
+              setTimeout(() => {
+                transactionId++;
+                meterValue = 0;
+                startChargingSession();
+              }, 20000);
+            }, 2000);
+          }
+          
+          ws.on('error', (error) => {
+            console.error('❌ WebSocket error for ' + chargerId + ':', error);
+          });
+          
+          ws.on('close', () => {
+            console.log('🔌 Connection closed for ' + chargerId);
+            // Try to reconnect after 10 seconds
+            setTimeout(() => {
+              console.log('🔄 Attempting to reconnect ' + chargerId + '...');
+              process.exit(0);
+            }, 10000);
+          });
+          
+          // Keep the process alive
+          process.on('SIGINT', () => {
+            console.log('🛑 Shutting down simulator for ' + chargerId);
+            ws.close();
+            process.exit(0);
+          });
+        \"
+      "
+    networks:
+      - default
+    restart: unless-stopped
+
+  simulator-3:
+    image: node:20-alpine
+    container_name: sim-003
+    working_dir: /app
+    command: >
+      sh -c "
+        npm install ws &&
+        node -e \"
+          const WebSocket = require('ws');
+          const chargerId = 'SIM-003';
+          const csmsUrl = 'ws://host.docker.internal:3001/ocpp/' + chargerId;
+          
+          console.log('🚀 Starting simulator for ' + chargerId);
+          
+          const ws = new WebSocket(csmsUrl, 'ocpp1.6');
+          
+          ws.on('open', () => {
+            console.log('✅ Connected to CSMS for ' + chargerId);
+            
+            // Send BootNotification
+            const bootNotification = {
+              messageTypeId: 2,
+              uniqueId: 'boot-' + Date.now(),
+              action: 'BootNotification',
+              payload: {
+                chargePointVendor: 'Solidstudio',
+                chargePointModel: 'VirtualChargePoint',
+                chargePointSerialNumber: chargerId + '-SERIAL',
+                chargeBoxSerialNumber: chargerId + '-BOX',
+                firmwareVersion: '1.0.0',
+                iccid: '',
+                imsi: '',
+                meterType: 'AC',
+                meterSerialNumber: chargerId + '-METER'
+              }
+            };
+            
+            console.log('📤 Sending BootNotification for ' + chargerId);
+            ws.send(JSON.stringify(bootNotification));
+            
+            // Start charging session after 12 seconds
+            setTimeout(() => {
+              startChargingSession();
+            }, 12000);
+          });
+          
+          let transactionId = 1;
+          let meterValue = 0;
+          let isCharging = false;
+          
+          function startChargingSession() {
+            if (isCharging) return;
+            
+            isCharging = true;
+            console.log('🔌 Starting charging session for ' + chargerId);
+            
+            // Send StatusNotification - Charging
+            const statusNotification = {
+              messageTypeId: 2,
+              uniqueId: 'status-charging-' + Date.now(),
+              action: 'StatusNotification',
+              payload: {
+                connectorId: 1,
+                errorCode: 'NoError',
+                status: 'Charging'
+              }
+            };
+            console.log('📤 Sending StatusNotification (Charging) for ' + chargerId);
+            ws.send(JSON.stringify(statusNotification));
+            
+            // Send StartTransaction
+            const startTransaction = {
+              messageTypeId: 2,
+              uniqueId: 'start-' + Date.now(),
+              action: 'StartTransaction',
+              payload: {
+                connectorId: 1,
+                idTag: 'TEST-TAG',
+                meterStart: 0,
+                timestamp: new Date().toISOString()
+              }
+            };
+            console.log('📤 Sending StartTransaction for ' + chargerId);
+            ws.send(JSON.stringify(startTransaction));
+            
+            // Send meter values every 10 seconds
+            const meterInterval = setInterval(() => {
+              if (!isCharging) {
+                clearInterval(meterInterval);
+                return;
+              }
+              
+              meterValue += Math.random() * 0.4;
+              
+              const meterValues = {
+                messageTypeId: 2,
+                uniqueId: 'meter-' + Date.now(),
+                action: 'MeterValues',
+                payload: {
+                  connectorId: 1,
+                  transactionId: transactionId,
+                  meterValue: [{
+                    timestamp: new Date().toISOString(),
+                    sampledValue: [{
+                      value: meterValue.toFixed(3),
+                      context: 'Sample.Periodic',
+                      format: 'Raw',
+                      measurand: 'Energy.Active.Import.Register',
+                      phase: 'L1',
+                      location: 'Outlet',
+                      unit: 'kWh'
+                    }]
+                  }]
+                }
+              };
+              console.log('📤 Sending MeterValues for ' + chargerId + ': ' + meterValue.toFixed(3) + ' kWh');
+              ws.send(JSON.stringify(meterValues));
+            }, 10000);
+            
+            // Stop charging after 5 minutes
+            setTimeout(() => {
+              if (isCharging) {
+                stopChargingSession();
+              }
+            }, 300000);
+          }
+          
+          function stopChargingSession() {
+            if (!isCharging) return;
+            
+            isCharging = false;
+            console.log('🔌 Stopping charging session for ' + chargerId);
+            
+            // Send StopTransaction
+            const stopTransaction = {
+              messageTypeId: 2,
+              uniqueId: 'stop-' + Date.now(),
+              action: 'StopTransaction',
+              payload: {
+                transactionId: transactionId,
+                timestamp: new Date().toISOString(),
+                meterStop: meterValue,
+                reason: 'EVDisconnected'
+              }
+            };
+            console.log('📤 Sending StopTransaction for ' + chargerId);
+            ws.send(JSON.stringify(stopTransaction));
+            
+            // Send StatusNotification - Available
+            setTimeout(() => {
+              const statusNotification = {
+                messageTypeId: 2,
+                uniqueId: 'status-available-' + Date.now(),
+                action: 'StatusNotification',
+                payload: {
+                  connectorId: 1,
+                  errorCode: 'NoError',
+                  status: 'Available'
+                }
+              };
+              console.log('📤 Sending StatusNotification (Available) for ' + chargerId);
+              ws.send(JSON.stringify(statusNotification));
+              
+              // Start a new session after 25 seconds
+              setTimeout(() => {
+                transactionId++;
+                meterValue = 0;
+                startChargingSession();
+              }, 25000);
+            }, 2000);
+          }
+          
+          ws.on('error', (error) => {
+            console.error('❌ WebSocket error for ' + chargerId + ':', error);
+          });
+          
+          ws.on('close', () => {
+            console.log('🔌 Connection closed for ' + chargerId);
+            // Try to reconnect after 10 seconds
+            setTimeout(() => {
+              console.log('🔄 Attempting to reconnect ' + chargerId + '...');
+              process.exit(0);
+            }, 10000);
+          });
+          
+          // Keep the process alive
+          process.on('SIGINT', () => {
+            console.log('🛑 Shutting down simulator for ' + chargerId);
+            ws.close();
+            process.exit(0);
+          });
+        \"
+      "
+    networks:
+      - default
+    restart: unless-stopped
+
+networks:
+  default:
+    driver: bridge

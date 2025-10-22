@@ -130,6 +130,7 @@ export class OCPPConnectionManager extends EventEmitter {
 
     const messageId = this.generateMessageId();
     const request = [2, messageId, action, payload]; // OCPP 1.6 format
+    const startAt = Date.now();
 
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -137,7 +138,7 @@ export class OCPPConnectionManager extends EventEmitter {
         reject(new Error(`Request timeout for ${action}`));
       }, this.requestTimeout);
 
-      connection.pendingRequests.set(messageId, { resolve, reject, timeout });
+      connection.pendingRequests.set(messageId, { resolve, reject, timeout, startAt, action });
 
       try {
         connection.ws.send(JSON.stringify(request));
@@ -174,12 +175,40 @@ export class OCPPConnectionManager extends EventEmitter {
   }
 
   setupWebSocketHandlers(connection) {
-    connection.ws.on('message', (data) => {
+    connection.ws.on('message', async (data) => {
       try {
-        const message = JSON.parse(data.toString());
-        this.handleMessage(connection, message);
+        const rawMessage = JSON.parse(data.toString());
+        
+        // Convert VCP object format to standard OCPP array format if needed
+        let message = rawMessage;
+        if (!Array.isArray(rawMessage) && typeof rawMessage === 'object') {
+          // VCP library sends: {messageTypeId: 2, uniqueId: "...", action: "...", payload: {...}}
+          // OCPP spec requires: [2, "uniqueId", "action", {...}]
+          if (rawMessage.messageTypeId && rawMessage.uniqueId && rawMessage.action) {
+            message = [
+              rawMessage.messageTypeId,
+              rawMessage.uniqueId,
+              rawMessage.action,
+              rawMessage.payload || {}
+            ];
+            console.log(`🔄 Converted VCP message format for ${connection.chargerId}: ${rawMessage.action}`);
+          } else {
+            console.error(`❌ Unknown OCPP message format from ${connection.chargerId}`);
+            console.error(`📋 Received:`, JSON.stringify(rawMessage).substring(0, 300));
+            return;
+          }
+        }
+        
+        // Validate message is now an array
+        if (!Array.isArray(message)) {
+          console.error(`❌ Invalid OCPP message format from ${connection.chargerId}: expected array after conversion`);
+          return;
+        }
+        
+        await this.handleMessage(connection, message);
       } catch (error) {
         console.error(`❌ Failed to parse message from ${connection.chargerId}:`, error);
+        console.error(`📋 Raw data:`, data.toString().substring(0, 200));
       }
     });
 
@@ -194,19 +223,22 @@ export class OCPPConnectionManager extends EventEmitter {
   }
 
   async handleMessage(connection, message) {
-    const [messageType, messageId, action, payload] = message;
+    const messageType = message[0];
     connection.lastMessageTime = new Date();
 
     try {
       switch (messageType) {
-        case 2: // CALL
-          await this.handleIncomingCall(connection, messageId, action, payload);
+        case 2: // CALL - format: [2, messageId, action, payload]
+          const [, callMessageId, action, payload] = message;
+          await this.handleIncomingCall(connection, callMessageId, action, payload);
           break;
-        case 3: // CALL_RESULT
-          await this.handleCallResult(connection, messageId, payload);
+        case 3: // CALL_RESULT - format: [3, messageId, payload]
+          const [, resultMessageId, resultPayload] = message;
+          await this.handleCallResult(connection, resultMessageId, resultPayload);
           break;
-        case 4: // CALL_ERROR
-          await this.handleCallError(connection, messageId, payload);
+        case 4: // CALL_ERROR - format: [4, messageId, errorCode, errorDescription, errorDetails]
+          const [, errorMessageId, errorCode, errorDescription, errorDetails] = message;
+          await this.handleCallError(connection, errorMessageId, { errorCode, errorDescription, errorDetails });
           break;
         default:
           console.warn(`⚠️ Unknown message type from ${connection.chargerId}:`, messageType);
@@ -241,16 +273,26 @@ export class OCPPConnectionManager extends EventEmitter {
   }
 
   async handleCallResult(connection, messageId, payload) {
-    console.log(`📥 Received CallResult for ${connection.chargerId} (messageId: ${messageId}):`, payload);
     const pendingRequest = connection.pendingRequests.get(messageId);
     if (pendingRequest) {
-      console.log(`✅ Found pending request for messageId: ${messageId}`);
+      const latencyMs = Date.now() - (pendingRequest.startAt || Date.now());
+      console.log(`✅ OCPP CallResult resolved`, {
+        chargerId: connection.chargerId,
+        messageId,
+        action: pendingRequest.action,
+        latencyMs,
+        payload
+      });
       clearTimeout(pendingRequest.timeout);
       connection.pendingRequests.delete(messageId);
       pendingRequest.resolve(payload);
     } else {
-      console.log(`❌ No pending request found for messageId: ${messageId}`);
-      console.log(`📤 Current pending requests:`, Array.from(connection.pendingRequests.keys()));
+      console.log(`❌ No pending request found for CallResult`, {
+        chargerId: connection.chargerId,
+        messageId,
+        payload,
+        pendingKeys: Array.from(connection.pendingRequests.keys())
+      });
     }
   }
 

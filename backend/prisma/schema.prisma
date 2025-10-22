@@ -1,0 +1,252 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Charger {
+  id                String             @id @db.VarChar(50)
+  vendor            String             @db.VarChar(100)
+  model             String             @db.VarChar(100)
+  serialNumber      String?            @map("serial_number") @db.VarChar(100)
+  firmwareVersion   String?            @map("firmware_version") @db.VarChar(50)
+  status            String?            @default("Unavailable") @db.VarChar(20)
+  errorCode         String?            @default("NoError") @map("error_code") @db.VarChar(50)
+  lastHeartbeat     DateTime?          @default(now()) @map("last_heartbeat") @db.Timestamp(6)
+  createdAt         DateTime?          @default(now()) @map("created_at") @db.Timestamp(6)
+  updatedAt         DateTime?          @default(now()) @updatedAt @map("updated_at") @db.Timestamp(6)
+  chargingProfiles  ChargingProfile[]
+  configurationKeys ConfigurationKey[]
+  connectors        Connector[]
+  ocppMessages      OcppMessage[]
+  sessions          Session[]
+  siteConnectors    SiteConnector[]
+  transactions      Transaction[]
+
+  @@index([lastHeartbeat], map: "idx_chargers_last_heartbeat")
+  @@index([status], map: "idx_chargers_status")
+  @@map("chargers")
+}
+
+model Connector {
+  id               Int               @id @default(autoincrement())
+  chargerId        String?           @map("charger_id") @db.VarChar(50)
+  connectorNumber  Int               @map("connector_number")
+  status           String?           @default("Unavailable") @db.VarChar(20)
+  errorCode        String?           @default("NoError") @map("error_code") @db.VarChar(50)
+  lastStatusUpdate DateTime?         @default(now()) @map("last_status_update") @db.Timestamp(6)
+  createdAt        DateTime?         @default(now()) @map("created_at") @db.Timestamp(6)
+  updatedAt        DateTime?         @default(now()) @updatedAt @map("updated_at") @db.Timestamp(6)
+  chargingProfiles ChargingProfile[]
+  charger          Charger?          @relation(fields: [chargerId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  meterValues      MeterValue[]
+  sessions         Session[]
+  siteConnectors   SiteConnector[]
+
+  @@unique([chargerId, connectorNumber])
+  @@index([chargerId], map: "idx_connectors_charger_id")
+  @@index([status], map: "idx_connectors_status")
+  @@map("connectors")
+}
+
+model Transaction {
+  id                String       @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  chargerId         String?      @map("charger_id") @db.VarChar(50)
+  connectorId       Int?         @map("connector_id")
+  transactionId     String       @map("transaction_id") @db.VarChar(100)
+  idTag             String       @map("id_tag") @db.VarChar(50)
+  startTime         DateTime     @map("start_time") @db.Timestamp(6)
+  endTime           DateTime?    @map("end_time") @db.Timestamp(6)
+  meterStart        Decimal?     @default(0) @map("meter_start") @db.Decimal(10, 3)
+  meterStop         Decimal?     @map("meter_stop") @db.Decimal(10, 3)
+  currentMeterValue Decimal?     @default(0) @map("current_meter_value") @db.Decimal(10, 3)
+  power             Decimal?     @default(0) @db.Decimal(8, 2)
+  status            String?      @default("Active") @db.VarChar(20)
+  reason            String?      @db.VarChar(100)
+  createdAt         DateTime?    @default(now()) @map("created_at") @db.Timestamp(6)
+  updatedAt         DateTime?    @default(now()) @updatedAt @map("updated_at") @db.Timestamp(6)
+  meterValues       MeterValue[]
+  sessions          Session[]
+  charger           Charger?     @relation(fields: [chargerId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([chargerId], map: "idx_transactions_charger_id")
+  @@index([startTime], map: "idx_transactions_start_time")
+  @@index([status], map: "idx_transactions_status")
+  @@map("transactions")
+}
+
+model MeterValue {
+  id            String       @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  transactionId String?      @map("transaction_id") @db.Uuid
+  connectorId   Int?         @map("connector_id")
+  timestamp     DateTime     @db.Timestamp(6)
+  measurand     String?      @db.VarChar(50)
+  value         Decimal?     @db.Decimal(15, 6)
+  unit          String?      @db.VarChar(10)
+  phase         String?      @db.VarChar(10)
+  location      String?      @db.VarChar(20)
+  context       String?      @db.VarChar(30)
+  createdAt     DateTime?    @default(now()) @map("created_at") @db.Timestamp(6)
+  connector     Connector?   @relation(fields: [connectorId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  transaction   Transaction? @relation(fields: [transactionId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([timestamp], map: "idx_meter_values_timestamp")
+  @@index([transactionId], map: "idx_meter_values_transaction_id")
+  @@map("meter_values")
+}
+
+model Session {
+  id             String       @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  chargerId      String?      @map("charger_id") @db.VarChar(50)
+  connectorId    Int?         @map("connector_id")
+  transactionId  String?      @map("transaction_id") @db.Uuid
+  startTime      DateTime     @map("start_time") @db.Timestamp(6)
+  endTime        DateTime?    @map("end_time") @db.Timestamp(6)
+  energyConsumed Decimal?     @default(0) @map("energy_consumed") @db.Decimal(10, 3)
+  cost           Decimal?     @default(0) @db.Decimal(10, 2)
+  userId         String?      @map("user_id") @db.VarChar(50)
+  sessionType    String?      @default("Standard") @map("session_type") @db.VarChar(20)
+  createdAt      DateTime?    @default(now()) @map("created_at") @db.Timestamp(6)
+  charger        Charger?     @relation(fields: [chargerId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  connector      Connector?   @relation(fields: [connectorId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  transaction    Transaction? @relation(fields: [transactionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([chargerId], map: "idx_sessions_charger_id")
+  @@index([startTime], map: "idx_sessions_start_time")
+  @@map("sessions")
+}
+
+model ChargingProfile {
+  id                     String                   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  chargerId              String?                  @map("charger_id") @db.VarChar(50)
+  connectorId            Int?                     @map("connector_id")
+  chargingProfileId      Int                      @map("charging_profile_id")
+  stackLevel             Int                      @map("stack_level")
+  chargingProfilePurpose String                   @map("charging_profile_purpose") @db.VarChar(30)
+  chargingProfileKind    String                   @map("charging_profile_kind") @db.VarChar(20)
+  recurrencyKind         String?                  @map("recurrency_kind") @db.VarChar(10)
+  validFrom              DateTime?                @map("valid_from") @db.Timestamp(6)
+  validTo                DateTime?                @map("valid_to") @db.Timestamp(6)
+  duration               Int?
+  startSchedule          DateTime?                @map("start_schedule") @db.Timestamp(6)
+  chargingRateUnit       String                   @map("charging_rate_unit") @db.VarChar(5)
+  minChargingRate        Decimal?                 @map("min_charging_rate") @db.Decimal(8, 2)
+  status                 String?                  @default("Active") @db.VarChar(20)
+  createdAt              DateTime?                @default(now()) @map("created_at") @db.Timestamp(6)
+  updatedAt              DateTime?                @default(now()) @updatedAt @map("updated_at") @db.Timestamp(6)
+  charger                Charger?                 @relation(fields: [chargerId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  connector              Connector?               @relation(fields: [connectorId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  schedulePeriods        ChargingSchedulePeriod[]
+
+  @@index([chargerId], map: "idx_charging_profiles_charger_id")
+  @@map("charging_profiles")
+}
+
+model ChargingSchedulePeriod {
+  id                String           @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  chargingProfileId String?          @map("charging_profile_id") @db.Uuid
+  startPeriod       Int              @map("start_period")
+  limitValue        Decimal          @map("limit_value") @db.Decimal(8, 2)
+  numberPhases      Int?             @map("number_phases")
+  createdAt         DateTime?        @default(now()) @map("created_at") @db.Timestamp(6)
+  chargingProfile   ChargingProfile? @relation(fields: [chargingProfileId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@map("charging_schedule_periods")
+}
+
+model ConfigurationKey {
+  id        String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  chargerId String?   @map("charger_id") @db.VarChar(50)
+  keyName   String    @map("key_name") @db.VarChar(100)
+  value     String?
+  readonly  Boolean?  @default(false)
+  createdAt DateTime? @default(now()) @map("created_at") @db.Timestamp(6)
+  updatedAt DateTime? @default(now()) @updatedAt @map("updated_at") @db.Timestamp(6)
+  charger   Charger?  @relation(fields: [chargerId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([chargerId, keyName])
+  @@map("configuration_keys")
+}
+
+model OcppMessage {
+  id               String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  chargerId        String?   @map("charger_id") @db.VarChar(50)
+  messageType      Int       @map("message_type")
+  messageId        String    @map("message_id") @db.VarChar(50)
+  action           String?   @db.VarChar(50)
+  payload          Json?
+  direction        String    @db.VarChar(10)
+  status           String?   @default("Success") @db.VarChar(20)
+  errorCode        String?   @map("error_code") @db.VarChar(50)
+  errorDescription String?   @map("error_description")
+  createdAt        DateTime? @default(now()) @map("created_at") @db.Timestamp(6)
+  charger          Charger?  @relation(fields: [chargerId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([chargerId], map: "idx_ocpp_messages_charger_id")
+  @@index([createdAt], map: "idx_ocpp_messages_created_at")
+  @@map("ocpp_messages")
+}
+
+model Site {
+  id                  String          @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  name                String          @db.VarChar(100)
+  location            String?         @db.VarChar(200)
+  address             String?
+  latitude            Decimal?        @db.Decimal(10, 8)
+  longitude           Decimal?        @db.Decimal(11, 8)
+  totalConnectors     Int?            @default(0) @map("total_connectors")
+  availableConnectors Int?            @default(0) @map("available_connectors")
+  totalPower          Decimal?        @default(0) @map("total_power") @db.Decimal(8, 2)
+  currentPower        Decimal?        @default(0) @map("current_power") @db.Decimal(8, 2)
+  status              String?         @default("Active") @db.VarChar(20)
+  createdAt           DateTime?       @default(now()) @map("created_at") @db.Timestamp(6)
+  updatedAt           DateTime?       @default(now()) @updatedAt @map("updated_at") @db.Timestamp(6)
+  siteConnectors      SiteConnector[]
+
+  @@map("sites")
+}
+
+model SiteConnector {
+  id          String     @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  siteId      String?    @map("site_id") @db.Uuid
+  chargerId   String?    @map("charger_id") @db.VarChar(50)
+  connectorId Int?       @map("connector_id")
+  createdAt   DateTime?  @default(now()) @map("created_at") @db.Timestamp(6)
+  charger     Charger?   @relation(fields: [chargerId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  connector   Connector? @relation(fields: [connectorId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  site        Site?      @relation(fields: [siteId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@map("site_connectors")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model audit_logs {
+  id            String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  timestamp     DateTime  @default(now()) @db.Timestamp(6)
+  request_id    String?   @db.VarChar(100)
+  actor_type    String    @db.VarChar(50)
+  actor_id      String?   @db.VarChar(100)
+  actor_email   String?   @db.VarChar(255)
+  action        String    @db.VarChar(100)
+  resource_type String    @db.VarChar(100)
+  resource_id   String?   @db.VarChar(100)
+  changes       Json?     @default("{}")
+  metadata      Json?     @default("{}")
+  ip_address    String?   @db.Inet
+  user_agent    String?
+  status        String    @default("success") @db.VarChar(50)
+  error_message String?
+  created_at    DateTime? @default(now()) @db.Timestamp(6)
+
+  @@index([action], map: "idx_audit_logs_action")
+  @@index([actor_id], map: "idx_audit_logs_actor_id")
+  @@index([changes], map: "idx_audit_logs_changes", type: Gin)
+  @@index([metadata], map: "idx_audit_logs_metadata", type: Gin)
+  @@index([request_id], map: "idx_audit_logs_request_id")
+  @@index([resource_type, resource_id], map: "idx_audit_logs_resource")
+  @@index([timestamp(sort: Desc)], map: "idx_audit_logs_timestamp")
+}

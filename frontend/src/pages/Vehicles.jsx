@@ -9,6 +9,21 @@ export default function Vehicles() {
   const [vehicles, setVehicles] = useState([])
   const [selectedVehicle, setSelectedVehicle] = useState(null)
   const [isModalOpen, setIsModalOpen] = useState(false)
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false)
+  const [newVehicle, setNewVehicle] = useState({
+    type: 'Virtual',
+    licensePlate: '',
+    comNo: '',
+    vin: '',
+    fuelType: 'Electric',
+    mileage: '',
+    hint: '',
+    name: '',
+    model: '',
+    batterySize: 550,
+    maxChargingPower: 150,
+    supportsPausing: true
+  })
   const [searchTerm, setSearchTerm] = useState('')
   const [filterStatus, setFilterStatus] = useState('all')
   const [sortBy, setSortBy] = useState('name')
@@ -388,7 +403,10 @@ export default function Vehicles() {
               <FiDownload className="w-4 h-4" />
               Export Data
             </button>
-            <button className="px-4 py-2 bg-slate-600 text-white rounded-lg hover:bg-slate-700 flex items-center gap-2">
+            <button 
+              onClick={() => setIsAddModalOpen(true)}
+              className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center gap-2"
+            >
               <FiPlus className="w-4 h-4" />
               Add Vehicle
             </button>
@@ -946,6 +964,329 @@ export default function Vehicles() {
                   </div>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add Vehicle Modal */}
+      {isAddModalOpen && (
+        <div 
+          className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[9999] p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setIsAddModalOpen(false)
+            }
+          }}
+        >
+          <div 
+            className={`rounded-2xl shadow-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto transition-colors ${
+              isDark ? 'bg-slate-800' : 'bg-white'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-6">
+              <div className="flex items-center justify-between mb-6">
+                <h2 className={`text-xl font-semibold transition-colors ${
+                  isDark ? 'text-white' : 'text-gray-900'
+                }`}>Create vehicle</h2>
+                <button 
+                  onClick={() => setIsAddModalOpen(false)}
+                  className={`p-2 rounded-full transition-colors ${
+                    isDark 
+                      ? 'text-slate-400 hover:text-slate-200 hover:bg-slate-700' 
+                      : 'text-gray-400 hover:text-gray-600 hover:bg-gray-100'
+                  }`}
+                >
+                  <FiX className="w-6 h-6" />
+                </button>
+              </div>
+
+              <form onSubmit={(e) => {
+                e.preventDefault()
+                // Add the new vehicle
+                const vehicleToAdd = {
+                  id: vehicles.length + 1,
+                  name: newVehicle.name || `Vehicle ${vehicles.length + 1}`,
+                  model: newVehicle.model || 'Unknown Model',
+                  licensePlate: newVehicle.licensePlate,
+                  macAddress: `FO:00:39:87:50:${(vehicles.length + 16).toString().padStart(2, '0')}`,
+                  batterySize: newVehicle.batterySize,
+                  maxChargingPower: newVehicle.maxChargingPower,
+                  supportsPausing: newVehicle.supportsPausing,
+                  chargingSessions: 0,
+                  totalEnergyCharged: 0,
+                  successRate: 0,
+                  firstSeen: new Date().toISOString().split('T')[0],
+                  avgChargePower: 0,
+                  avgSessionDuration: 0,
+                  avgChargeAmount: 0,
+                  status: 'available',
+                  notes: newVehicle.hint,
+                  vin: newVehicle.vin,
+                  comNo: newVehicle.comNo,
+                  type: newVehicle.type,
+                  fuelType: newVehicle.fuelType,
+                  mileage: newVehicle.mileage
+                }
+                setVehicles(prev => [...prev, vehicleToAdd])
+                setIsAddModalOpen(false)
+                // Reset form
+                setNewVehicle({
+                  type: 'Virtual',
+                  licensePlate: '',
+                  comNo: '',
+                  vin: '',
+                  fuelType: 'Electric',
+                  mileage: '',
+                  hint: '',
+                  name: '',
+                  model: '',
+                  batterySize: 550,
+                  maxChargingPower: 150,
+                  supportsPausing: true
+                })
+              }} className="space-y-4">
+                {/* Type */}
+                <div>
+                  <label className={`block text-sm font-medium mb-1 transition-colors ${
+                    isDark ? 'text-slate-300' : 'text-gray-700'
+                  }`}>
+                    Type *
+                  </label>
+                  <select
+                    required
+                    value={newVehicle.type}
+                    onChange={(e) => setNewVehicle(prev => ({ ...prev, type: e.target.value }))}
+                    className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                      isDark 
+                        ? 'bg-slate-700 border-slate-600 text-white' 
+                        : 'bg-white border-gray-300 text-gray-900'
+                    }`}
+                  >
+                    <option value="Virtual">Virtual</option>
+                    <option value="Physical">Physical</option>
+                    <option value="Hybrid">Hybrid</option>
+                  </select>
+                </div>
+
+                {/* License Plate */}
+                <div>
+                  <label className={`block text-sm font-medium mb-1 transition-colors ${
+                    isDark ? 'text-slate-300' : 'text-gray-700'
+                  }`}>
+                    License plate *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="MX"
+                    value={newVehicle.licensePlate}
+                    onChange={(e) => setNewVehicle(prev => ({ ...prev, licensePlate: e.target.value.toUpperCase() }))}
+                    className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                      isDark 
+                        ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-400' 
+                        : 'bg-white border-gray-300 text-gray-900 placeholder-gray-400'
+                    }`}
+                  />
+                </div>
+
+                {/* Com. No. */}
+                <div>
+                  <label className={`block text-sm font-medium mb-1 transition-colors ${
+                    isDark ? 'text-slate-300' : 'text-gray-700'
+                  }`}>
+                    Com. No.
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Communication Number"
+                    value={newVehicle.comNo}
+                    onChange={(e) => setNewVehicle(prev => ({ ...prev, comNo: e.target.value }))}
+                    className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                      isDark 
+                        ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-400' 
+                        : 'bg-white border-gray-300 text-gray-900 placeholder-gray-400'
+                    }`}
+                  />
+                </div>
+
+                {/* VIN */}
+                <div>
+                  <label className={`block text-sm font-medium mb-1 transition-colors ${
+                    isDark ? 'text-slate-300' : 'text-gray-700'
+                  }`}>
+                    VIN *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Vehicle Identification Number"
+                    value={newVehicle.vin}
+                    onChange={(e) => setNewVehicle(prev => ({ ...prev, vin: e.target.value.toUpperCase() }))}
+                    maxLength={17}
+                    className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                      isDark 
+                        ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-400' 
+                        : 'bg-white border-gray-300 text-gray-900 placeholder-gray-400'
+                    }`}
+                  />
+                </div>
+
+                {/* Fuel Type */}
+                <div>
+                  <label className={`block text-sm font-medium mb-1 transition-colors ${
+                    isDark ? 'text-slate-300' : 'text-gray-700'
+                  }`}>
+                    Fuel type *
+                  </label>
+                  <select
+                    required
+                    value={newVehicle.fuelType}
+                    onChange={(e) => setNewVehicle(prev => ({ ...prev, fuelType: e.target.value }))}
+                    className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                      isDark 
+                        ? 'bg-slate-700 border-slate-600 text-white' 
+                        : 'bg-white border-gray-300 text-gray-900'
+                    }`}
+                  >
+                    <option value="Electric">⚡ Electric</option>
+                    <option value="Hybrid">🔋 Hybrid</option>
+                    <option value="Diesel">🛢️ Diesel</option>
+                    <option value="Petrol">⛽ Petrol</option>
+                    <option value="Hydrogen">💨 Hydrogen</option>
+                  </select>
+                </div>
+
+                {/* Mileage */}
+                <div>
+                  <label className={`block text-sm font-medium mb-1 transition-colors ${
+                    isDark ? 'text-slate-300' : 'text-gray-700'
+                  }`}>
+                    Mileage
+                  </label>
+                  <input
+                    type="number"
+                    placeholder="Current mileage (km)"
+                    value={newVehicle.mileage}
+                    onChange={(e) => setNewVehicle(prev => ({ ...prev, mileage: e.target.value }))}
+                    className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                      isDark 
+                        ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-400' 
+                        : 'bg-white border-gray-300 text-gray-900 placeholder-gray-400'
+                    }`}
+                  />
+                </div>
+
+                {/* Hint/Notes */}
+                <div>
+                  <label className={`block text-sm font-medium mb-1 transition-colors ${
+                    isDark ? 'text-slate-300' : 'text-gray-700'
+                  }`}>
+                    Hint
+                  </label>
+                  <textarea
+                    rows={3}
+                    placeholder="Additional notes or hints about this vehicle..."
+                    value={newVehicle.hint}
+                    onChange={(e) => setNewVehicle(prev => ({ ...prev, hint: e.target.value }))}
+                    className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                      isDark 
+                        ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-400' 
+                        : 'bg-white border-gray-300 text-gray-900 placeholder-gray-400'
+                    }`}
+                  />
+                </div>
+
+                {/* Advanced Fields (Optional) */}
+                <div className="border-t pt-4 space-y-4">
+                  <h3 className={`text-sm font-semibold transition-colors ${
+                    isDark ? 'text-slate-300' : 'text-gray-700'
+                  }`}>Optional Vehicle Details</h3>
+                  
+                  {/* Name */}
+                  <div>
+                    <label className={`block text-sm font-medium mb-1 transition-colors ${
+                      isDark ? 'text-slate-300' : 'text-gray-700'
+                    }`}>
+                      Vehicle Name
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g., Fleet Vehicle 1"
+                      value={newVehicle.name}
+                      onChange={(e) => setNewVehicle(prev => ({ ...prev, name: e.target.value }))}
+                      className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                        isDark 
+                          ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-400' 
+                          : 'bg-white border-gray-300 text-gray-900 placeholder-gray-400'
+                      }`}
+                    />
+                  </div>
+
+                  {/* Model */}
+                  <div>
+                    <label className={`block text-sm font-medium mb-1 transition-colors ${
+                      isDark ? 'text-slate-300' : 'text-gray-700'
+                    }`}>
+                      Model
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g., Tesla Model 3"
+                      value={newVehicle.model}
+                      onChange={(e) => setNewVehicle(prev => ({ ...prev, model: e.target.value }))}
+                      className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                        isDark 
+                          ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-400' 
+                          : 'bg-white border-gray-300 text-gray-900 placeholder-gray-400'
+                      }`}
+                    />
+                  </div>
+
+                  {/* Battery Size (for electric vehicles) */}
+                  {newVehicle.fuelType === 'Electric' && (
+                    <div>
+                      <label className={`block text-sm font-medium mb-1 transition-colors ${
+                        isDark ? 'text-slate-300' : 'text-gray-700'
+                      }`}>
+                        Battery Size (kWh)
+                      </label>
+                      <input
+                        type="number"
+                        value={newVehicle.batterySize}
+                        onChange={(e) => setNewVehicle(prev => ({ ...prev, batterySize: parseInt(e.target.value) }))}
+                        className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-colors ${
+                          isDark 
+                            ? 'bg-slate-700 border-slate-600 text-white' 
+                            : 'bg-white border-gray-300 text-gray-900'
+                        }`}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Action Buttons */}
+                <div className="flex space-x-3 pt-4 border-t">
+                  <button
+                    type="button"
+                    onClick={() => setIsAddModalOpen(false)}
+                    className={`flex-1 px-4 py-2 rounded-lg font-medium transition-colors ${
+                      isDark 
+                        ? 'bg-slate-700 text-white hover:bg-slate-600' 
+                        : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
+                    }`}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg font-medium hover:bg-blue-700 transition-colors"
+                  >
+                    Apply
+                  </button>
+                </div>
+              </form>
             </div>
           </div>
         </div>

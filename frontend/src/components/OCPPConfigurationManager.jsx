@@ -81,7 +81,7 @@ export default function OCPPConfigurationManager({ isDark }) {
           <FiRefreshCw className="w-6 h-6 animate-spin text-blue-500" />
           <span className={`ml-2 transition-colors ${
             isDark ? 'text-slate-300' : 'text-gray-600'
-          }`}>Loading configurations...</span>
+          }`}></span>
         </div>
       </div>
     )

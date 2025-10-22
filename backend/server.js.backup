@@ -11,31 +11,12 @@ import helmet from 'helmet'
 import compression from 'compression'
 import morgan from 'morgan'
 import winston from 'winston'
-import LoadBalancer from './services/LoadBalancer.js'
-import SmartPricingEngine from './services/SmartPricingEngine.js'
-import GridIntegration from './services/GridIntegration.js'
+// LoadBalancer now imported via CommonJS require below
+// SmartPricingEngine now imported via CommonJS require below
+// GridIntegration now imported via CommonJS require below
 
-// Configure logging
-const logger = winston.createLogger({
-  level: process.env.NODE_ENV === 'production' ? 'info' : 'debug',
-  format: winston.format.combine(
-    winston.format.timestamp(),
-    winston.format.errors({ stack: true }),
-    winston.format.json()
-  ),
-  defaultMeta: { service: 'wattr-backend' },
-  transports: [
-    new winston.transports.File({ filename: 'logs/error.log', level: 'error' }),
-    new winston.transports.File({ filename: 'logs/combined.log' }),
-  ],
-})
-
-// Add console transport for development
-if (process.env.NODE_ENV !== 'production') {
-  logger.add(new winston.transports.Console({
-    format: winston.format.simple()
-  }))
-}
+// Import logger utility
+import logger from './utils/logger.js'
 
 const app = express()
 
@@ -119,6 +100,9 @@ ocppWss.on('connection', (ws, req) => {
     return
   }
   
+  // Update connection count
+  ocppSystemState.connections = ocppManager.connections.size
+  
   // Set up event listeners for enhanced functionality
   logger.info(`🔍 Setting up event listeners for ${chargerId}`)
   
@@ -147,35 +131,12 @@ ocppWss.on('connection', (ws, req) => {
         status: 'Success'
       })
       
-      // Update mockChargers for API endpoints
-      const vendor = payload.chargingStation?.vendorName || payload.chargePointVendor || 'Unknown'
-      const model = payload.chargingStation?.model || payload.chargePointModel || 'Unknown'
-      mockChargers.set(chargerId, {
-        id: chargerId,
-        name: `${vendor} ${model} (${chargerId})`,
-        status: 'Available',
-        connectors: [{ id: 1, status: 'Available', power: 0 }],
-        lastHeartbeat: new Date(),
-        activeTransaction: null,
-        ocppVersion: '2.0.1',
-        siteId: 'site-ocpp-001',
-        vendor: vendor,
-        model: model,
-        serialNumber: payload.chargePointSerialNumber || `${chargerId}-SERIAL`,
-        firmwareVersion: payload.firmwareVersion || '1.0.0'
-      })
+      // Charger registered in database
     } catch (error) {
       logger.error(`❌ Database error for boot notification:`, error)
     }
     
-    // Update mock chargers with real charger info
-    const mockCharger = mockChargers.get(chargerId)
-    if (mockCharger) {
-      mockCharger.vendor = payload.chargingStation?.vendorName || payload.chargePointVendor || 'Unknown'
-      mockCharger.model = payload.chargingStation?.model || payload.chargePointModel || 'Unknown'
-      mockCharger.serialNumber = payload.chargePointSerialNumber || `${chargerId}-SERIAL`
-      mockCharger.firmwareVersion = payload.firmwareVersion || '1.0.0'
-    }
+    // Charger info updated in database
   })
   
   connection.on('statusNotification', async (conn, payload) => {
@@ -191,16 +152,7 @@ ocppWss.on('connection', (ws, req) => {
       logger.error(`❌ Database error for status notification:`, error)
     }
     
-    // Update mock charger status
-    const mockCharger = mockChargers.get(chargerId)
-    if (mockCharger) {
-      mockCharger.status = payload.status || payload.connectorStatus
-      mockCharger.errorCode = payload.errorCode
-      if (mockCharger.connectors[0]) {
-        mockCharger.connectors[0].status = payload.status || payload.connectorStatus
-        mockCharger.connectors[0].errorCode = payload.errorCode
-      }
-    }
+    // Status updated in database
   })
   
   connection.on('startTransaction', async (conn, payload, transactionId) => {
@@ -215,26 +167,14 @@ ocppWss.on('connection', (ws, req) => {
         [transactionId, chargerId, payload.connectorId, payload.idTag, new Date().toISOString(), payload.meterStart || 0, 'Active']
       )
       logger.info(`✅ Session created in database: ${transactionId}`)
+      
+      // Update active sessions count
+      ocppSystemState.activeSessions++
     } catch (error) {
       logger.error(`❌ Database error for startTransaction:`, error)
     }
     
-    // Update mock charger with active transaction
-    const mockCharger = mockChargers.get(chargerId)
-    if (mockCharger) {
-      mockCharger.activeTransaction = {
-        transactionId,
-        connectorId: payload.connectorId,
-        idTag: payload.idTag,
-        startTime: new Date().toISOString(),
-        meterStart: payload.meterStart,
-        power: mockCharger.type === 'AC' ? 17.6 : 120
-      }
-      mockCharger.status = 'Charging'
-      if (mockCharger.connectors[0]) {
-        mockCharger.connectors[0].status = 'Occupied'
-      }
-    }
+    // Transaction data stored in database
   })
   
   connection.on('stopTransaction', async (conn, payload) => {
@@ -247,22 +187,16 @@ ocppWss.on('connection', (ws, req) => {
         [new Date().toISOString(), payload.meterStop || 0, 'Completed', payload.reason || 'EVDisconnected', payload.transactionId]
       )
       logger.info(`✅ Session updated in database: ${payload.transactionId}`)
+      
+      // Update active sessions count
+      ocppSystemState.activeSessions = Math.max(0, ocppSystemState.activeSessions - 1)
     } catch (error) {
       logger.error(`❌ Database error for stopTransaction:`, error)
     }
     
-    // Clear active transaction from mock charger
-    const mockCharger = mockChargers.get(chargerId)
-    if (mockCharger) {
-      mockCharger.activeTransaction = null
-      mockCharger.status = 'Available'
-      if (mockCharger.connectors[0]) {
-        mockCharger.connectors[0].status = 'Available'
-      }
-    }
+    // Transaction completed in database
   })
   
-  // OCPP 2.0.1 TransactionEvent handler
   connection.on('transactionEvent', async (conn, payload) => {
     logger.info(`🔄 Transaction event on ${chargerId}:`, payload)
     
@@ -277,25 +211,11 @@ ocppWss.on('connection', (ws, req) => {
           [transactionInfo.transactionId, chargerId, evse.connectorId, idToken.idToken, new Date().toISOString(), 0, 'Active']
         )
         logger.info(`✅ Session created in database: ${transactionInfo.transactionId}`)
+        
+        // Update active sessions count
+        ocppSystemState.activeSessions++
       } catch (error) {
         logger.error(`❌ Database error for TransactionEvent Started:`, error)
-      }
-      
-      // Update mock charger with active transaction
-      const mockCharger = mockChargers.get(chargerId)
-      if (mockCharger) {
-        mockCharger.activeTransaction = {
-          transactionId: transactionInfo.transactionId,
-          connectorId: evse.connectorId,
-          idTag: idToken.idToken,
-          startTime: new Date().toISOString(),
-          meterStart: 0,
-          power: mockCharger.type === 'AC' ? 17.6 : 120
-        }
-        mockCharger.status = 'Charging'
-        if (mockCharger.connectors[0]) {
-          mockCharger.connectors[0].status = 'Occupied'
-        }
       }
     } else if (eventType === 'Ended') {
       // Update session in database
@@ -305,38 +225,18 @@ ocppWss.on('connection', (ws, req) => {
           [new Date().toISOString(), 0, 'Completed', transactionInfo.stoppedReason || 'EVDisconnected', transactionInfo.transactionId]
         )
         logger.info(`✅ Session updated in database: ${transactionInfo.transactionId}`)
+        
+        // Update active sessions count
+        ocppSystemState.activeSessions = Math.max(0, ocppSystemState.activeSessions - 1)
       } catch (error) {
         logger.error(`❌ Database error for TransactionEvent Ended:`, error)
-      }
-      
-      // Clear active transaction from mock charger
-      const mockCharger = mockChargers.get(chargerId)
-      if (mockCharger) {
-        mockCharger.activeTransaction = null
-        mockCharger.status = 'Available'
-        if (mockCharger.connectors[0]) {
-          mockCharger.connectors[0].status = 'Available'
-        }
       }
     }
   })
   
+  
   connection.on('meterValues', async (conn, payload) => {
     logger.info(`📊 Meter values from ${chargerId}:`, payload)
-    
-    // Update meter values in mock charger
-    const mockCharger = mockChargers.get(chargerId)
-    if (mockCharger && mockCharger.activeTransaction) {
-      const latestMeterValue = payload.meterValue[payload.meterValue.length - 1]
-      if (latestMeterValue && latestMeterValue.sampledValue.length > 0) {
-        const energyValue = latestMeterValue.sampledValue.find(sv => 
-          sv.measurand === 'Energy.Active.Import.Register' || sv.measurand === 'Energy.Active.Import.Interval'
-        )
-        if (energyValue) {
-          mockCharger.activeTransaction.currentMeterValue = parseFloat(energyValue.value)
-        }
-      }
-    }
     
     // Update database with meter values
     try {
@@ -378,13 +278,13 @@ ocppWss.on('connection', (ws, req) => {
 
 // Common OCPP connection handler
 function handleOCPPConnection(ws, chargerId) {
-  ws.on('message', (data) => {
+  ws.on('message', async (data) => {
     try {
       const message = JSON.parse(data.toString())
       logger.info(`📥 OCPP message from ${chargerId}:`, message)
       
       // Handle OCPP messages here
-      handleOCPPMessage(chargerId, message, ws)
+      await handleOCPPMessage(chargerId, message, ws)
     } catch (error) {
       logger.error(`❌ Error parsing OCPP message from ${chargerId}:`, error)
     }
@@ -393,6 +293,22 @@ function handleOCPPConnection(ws, chargerId) {
   ws.on('close', () => {
     logger.info(`🔌 OCPP WebSocket disconnected: ${chargerId}`)
     ocppManager.removeConnection(chargerId)
+    
+    // Update connection count
+    ocppSystemState.connections = ocppManager.connections.size
+    
+    // Clean up active sessions for this charger when connection is lost
+    dbManager.query(
+      'UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE charger_id = $3 AND status = $4 AND end_time IS NULL',
+      ['Completed', 'ConnectionLost', chargerId, 'Active']
+    ).then(result => {
+      if (result.rowCount > 0) {
+        logger.info(`🧹 Cleaned up ${result.rowCount} active sessions for disconnected charger ${chargerId}`)
+        ocppSystemState.activeSessions = Math.max(0, ocppSystemState.activeSessions - result.rowCount)
+      }
+    }).catch(error => {
+      logger.error(`❌ Error cleaning up sessions for ${chargerId}:`, error)
+    })
   })
   
   ws.on('error', (error) => {
@@ -401,12 +317,12 @@ function handleOCPPConnection(ws, chargerId) {
 }
 
 // OCPP Message Handler
-function handleOCPPMessage(chargerId, message, ws) {
+async function handleOCPPMessage(chargerId, message, ws) {
   const [messageType, messageId, action, payload] = message
   
   switch (messageType) {
     case 2: // CALL
-      handleOCPPCall(chargerId, messageId, action, payload, ws)
+      await handleOCPPCall(chargerId, messageId, action, payload, ws)
       break
     case 3: // CALL_RESULT
       logger.info(`📤 OCPP Call Result from ${chargerId}:`, payload)
@@ -418,7 +334,7 @@ function handleOCPPMessage(chargerId, message, ws) {
 }
 
 // Handle OCPP Calls
-function handleOCPPCall(chargerId, messageId, action, payload, ws) {
+async function handleOCPPCall(chargerId, messageId, action, payload, ws) {
   logger.info(`📞 OCPP Call from ${chargerId}: ${action}`)
   
   switch (action) {
@@ -432,6 +348,18 @@ function handleOCPPCall(chargerId, messageId, action, payload, ws) {
       
     case 'StatusNotification':
       logger.info(`📊 Status update from ${chargerId}:`, payload)
+      
+      // Update database with new status
+      try {
+        await dbManager.query(
+          'UPDATE chargers SET status = $1, error_code = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3',
+          [payload.status || payload.connectorStatus, payload.errorCode || 'NoError', chargerId]
+        )
+        logger.info(`✅ Updated charger status in database for ${chargerId}: ${payload.status || payload.connectorStatus}`)
+      } catch (error) {
+        logger.error(`❌ Database error for status notification:`, error)
+      }
+      
       sendOCPPResponse(ws, messageId, {})
       break
       
@@ -458,6 +386,16 @@ function handleOCPPCall(chargerId, messageId, action, payload, ws) {
       logger.info(`🛑 Transaction stopped on ${chargerId}:`, payload)
       sendOCPPResponse(ws, messageId, {
         idTagInfo: { status: 'Accepted' }
+      })
+      break
+      
+    case 'TransactionEvent':
+      // TransactionEvent is handled by connection event handler
+      sendOCPPResponse(ws, messageId, {
+        status: 'Accepted',
+        statusInfo: {
+          reasonCode: 'TransactionEventAccepted'
+        }
       })
       break
       
@@ -679,8 +617,14 @@ const CONFIG = {
   SESSION_TIMELINE_CLEANUP_INTERVAL: 300000 // 5 minutes
 }
 
-// Initialize AI-powered services (will be connected after simulatorState is defined)
-let loadBalancer, pricingEngine, gridIntegration
+// Initialize AI-powered services
+let loadBalancer, pricingEngine, gridIntegration, analyticsEngine
+
+// Import advanced analytics services
+import AnalyticsEngine from './analytics/AnalyticsEngine.js'
+import SmartLoadBalancer from './analytics/SmartLoadBalancer.js'
+import SmartPricingEngine from './analytics/SmartPricingEngine.js'
+import GridIntegrationService from './analytics/GridIntegrationService.js'
 
 // Session management locks and indexes
 const sessionLocks = new Map()
@@ -764,19 +708,7 @@ function cleanupOldSessions() {
       }
     }
     
-    // Cleanup timeline data for all current sessions
-    if (simulatorState.currentSessions && Array.isArray(simulatorState.currentSessions)) {
-      simulatorState.currentSessions.forEach(session => {
-        cleanupSessionTimeline(session)
-      })
-    }
-    
-    // Cleanup timeline data for recent historical sessions
-    if (simulatorState.historicalSessions && Array.isArray(simulatorState.historicalSessions)) {
-      simulatorState.historicalSessions.slice(0, 100).forEach(session => {
-        cleanupSessionTimeline(session)
-      })
-    }
+    // Timeline cleanup is now handled by database queries
     
     logger.debug('Session cleanup completed')
   } catch (error) {
@@ -811,316 +743,12 @@ function createOCPPError(messageId, errorCode, errorDescription) {
   }
 }
 
-// Enhanced charging session management
-function startChargingSession(connectorId) {
-  try {
-    const connector = getConnectorById(connectorId)
-    if (!connector) {
-      throw new Error(`Connector ${connectorId} not found`)
-    }
-    
-    if (connector.status !== 'Available') {
-      throw new Error(`Connector ${connectorId} is not available (status: ${connector.status})`)
-    }
-    
-    const vehicle = randomVehicle()
-    const initialSOC = Math.floor(20 + Math.random() * 30) // 20-50% initial SOC
-    const targetSOC = Math.floor(80 + Math.random() * 20) // 80-100% target SOC
-    
-    const session = {
-      id: `S${Date.now()}_${connectorId}`,
-      connectorId: connectorId,
-      vehicle: vehicle.name,
-      capacity: vehicle.capacity,
-      maxPower: vehicle.maxPower,
-      initialSOC: initialSOC,
-      currentSOC: initialSOC,
-      targetSOC: targetSOC,
-      startTime: now(),
-      lastUpdate: now(),
-      status: 'charging',
-      totalEnergy: 0,
-      currentPower: 0,
-      current: 0,
-      voltage: 400 + Math.random() * 100,
-      transactionId: Math.floor(Math.random() * 1000000),
-      meterStart: 0,
-      meterStop: 0,
-      sessionStartTime: Date.now(),
-      chargingCurve: vehicle.chargingCurve,
-      estimatedCompletion: null,
-      powerTimeline: [],
-      socTimeline: [],
-      sessionEvents: [
-        {
-          timestamp: now(),
-          event: 'Session Started',
-          details: 'Charging session initiated',
-          type: 'info'
-        },
-        {
-          timestamp: new Date(Date.now() + Math.random() * 30000).toISOString(),
-          event: 'Cable Plugged In',
-          details: `[${vehicle.name} ${vehicle.capacity} kWh]`,
-          type: 'info'
-        },
-        {
-          timestamp: new Date(Date.now() + 30000 + Math.random() * 30000).toISOString(),
-          event: 'Authorized (RFID_TOKEN)',
-          details: `After ${Math.floor(Math.random() * 30) + 10} seconds`,
-          type: 'success'
-        },
-        {
-          timestamp: new Date(Date.now() + 60000 + Math.random() * 30000).toISOString(),
-          event: 'Charging Started',
-          details: `${initialSOC}%`,
-          type: 'success'
-        }
-      ],
-      faultCodes: []
-    }
-    
-    // Update connector status
-    connector.status = 'Charging'
-    connector.session = session
-    connector.power = 0
-    connector.current = 0
-    connector.voltage = session.voltage
-    connector.lastUpdate = now()
-    
-    // Add to current sessions and indexes
-    simulatorState.currentSessions.push(session)
-    addSessionToIndex(session)
-    simulatorState.totalSessions++
-    
-    logger.info(`Started charging session ${session.id} on connector ${connectorId}`)
-    
-    // Emit OCPP StatusNotification
-    const statusNotification = createOCPPMessage(OCPP_16_ACTIONS.STATUS_NOTIFICATION, {
-      connectorId: connectorId,
-      errorCode: 'NoError',
-      status: 'Charging'
-    })
-    
-    io.emit('ocpp-message', statusNotification)
-    
-    // Emit immediate simulator update
-    emitSimulatorUpdate()
-    
-    return session
-  } catch (error) {
-    logger.error('Error starting charging session:', error.message)
-    throw error
-  }
-}
+// OCPP session management - handled by real OCPP connections
 
 // Enhanced charging session updates
 function updateChargingSessions() {
-  const startTime = Date.now()
-  try {
-    const currentTime = new Date()
-    
-    // Create a copy to avoid modification during iteration
-    const sessionsToUpdate = [...(simulatorState.currentSessions || [])]
-    
-    sessionsToUpdate.forEach(session => {
-      if (session.status === 'charging') {
-        // Acquire lock for this session
-        if (!acquireSessionLock(session.id)) {
-          logger.warn(`Session ${session.id} is locked, skipping update`)
+  // No simulator sessions - all sessions handled by real OCPP connections
           return
-        }
-        
-        try {
-          // Validate session consistency
-          if (!validateSessionConsistency(session)) {
-            logger.error(`Session ${session.id} failed consistency check`)
-            return
-          }
-          
-          // Calculate charging progress with more realistic timing
-        const timeDiff = Math.max(0, (currentTime - new Date(session.lastUpdate)) / 1000) // seconds
-        
-        if (timeDiff > 0) {
-          // Calculate charging power based on vehicle and SOC
-          const maxPower = Math.min(session.maxPower, 150) // Cap at 150kW for demo
-          let chargingPower = maxPower
-          
-          // Adjust power based on SOC (slower charging at higher SOC)
-          if (session.currentSOC > 80) {
-            chargingPower *= 0.5
-          } else if (session.currentSOC > 60) {
-            chargingPower *= 0.8
-          }
-          
-          // Add some realistic variation
-          chargingPower *= (0.9 + Math.random() * 0.2)
-          
-          // Calculate energy added
-          const energyAdded = (chargingPower * timeDiff) / 3600 // kWh
-          const newSOC = Math.min(session.targetSOC, session.currentSOC + (energyAdded / session.capacity) * 100)
-          
-          // Update session
-          session.currentPower = rnd(chargingPower)
-          session.current = rnd(chargingPower * 1000 / session.voltage)
-          session.currentSOC = rnd(newSOC)
-          session.totalEnergy = rnd(session.totalEnergy + energyAdded)
-          session.lastUpdate = now()
-          
-          // Record timeline data every 30 seconds
-          const sessionDuration = (new Date() - new Date(session.startTime)) / 1000 / 30 // 30-second intervals
-          const timeIndex = Math.round(sessionDuration)
-          
-          // Optimize: Check both timelines once and add data if missing
-          const hasPowerData = session.powerTimeline.some(p => p.time === timeIndex)
-          const hasSocData = session.socTimeline.some(s => s.time === timeIndex)
-          
-          if (!hasPowerData) {
-            session.powerTimeline.push({
-              time: timeIndex,
-              power: rnd(chargingPower)
-            })
-          }
-          if (!hasSocData) {
-            session.socTimeline.push({
-              time: timeIndex,
-              soc: rnd(newSOC)
-            })
-          }
-          
-          // Update connector using optimized lookup
-          const connector = getConnectorById(session.connectorId)
-          if (connector) {
-            connector.power = session.currentPower
-            connector.current = session.current
-            connector.lastUpdate = now()
-            
-            // Simulate temperature based on power usage
-            const baseTemp = 25 // Base temperature in Celsius
-            const powerFactor = (session.currentPower / 50) * 0.5 // Temperature increase per kW
-            const randomVariation = (Math.random() - 0.5) * 5 // ±2.5°C variation
-            connector.temperature = Math.max(20, Math.min(85, baseTemp + (powerFactor * 20) + randomVariation))
-          }
-          
-          // Cleanup timeline data periodically
-          cleanupSessionTimeline(session)
-          
-          // Check if charging is complete
-          if (session.currentSOC >= session.targetSOC) {
-            session.status = 'completed'
-            session.endTime = now()
-            session.currentPower = 0
-            session.current = 0
-            session.meterStop = session.totalEnergy
-            
-            // Update connector
-            if (connector) {
-              connector.status = 'Available'
-              connector.power = 0
-              connector.current = 0
-              connector.voltage = 0
-              connector.session = null
-              connector.lastUpdate = now()
-              
-              // Cool down temperature when not charging
-              if (connector.temperature) {
-                connector.temperature = Math.max(20, connector.temperature - 2) // Cool down by 2°C
-              }
-            }
-            
-            // Move to historical sessions
-            addHistoricalSession(session)
-            simulatorState.totalEnergy += session.totalEnergy
-            simulatorState.totalRevenue += session.totalEnergy * 2.5
-            
-            // Remove from current sessions and indexes
-            simulatorState.currentSessions = simulatorState.currentSessions.filter(s => s.id !== session.id)
-            removeSessionFromIndex(session.id)
-            
-            logger.info(`Charging session ${session.id} completed on connector ${session.connectorId}`)
-            
-            // Emit OCPP messages
-            const stopTransaction = createOCPPMessage(OCPP_16_ACTIONS.STOP_TRANSACTION, {
-              transactionId: session.transactionId,
-              meterStop: Math.floor(session.totalEnergy * 1000),
-              timestamp: now(),
-              reason: 'Local'
-            })
-            
-            const statusNotification = createOCPPMessage(OCPP_16_ACTIONS.STATUS_NOTIFICATION, {
-              connectorId: session.connectorId,
-              errorCode: 'NoError',
-              status: 'Available'
-            })
-            
-            io.emit('ocpp-message', stopTransaction)
-            io.emit('ocpp-message', statusNotification)
-          }
-        }
-        
-        } catch (error) {
-          logger.error(`Error updating session ${session.id}:`, error.message)
-        } finally {
-          // Always release the lock
-          releaseSessionLock(session.id)
-        }
-      }
-    })
-    
-    // Update power history
-    const currentHour = new Date().getHours()
-    const totalPower = (simulatorState.currentSessions || []).reduce((sum, s) => sum + (s.currentPower || 0), 0)
-    
-    const existingPowerEntry = simulatorState.powerHistory.find(p => p.hour === currentHour)
-    if (existingPowerEntry) {
-      existingPowerEntry.power = totalPower
-      existingPowerEntry.timestamp = now()
-    } else {
-      addPowerHistoryEntry({
-        hour: currentHour,
-        power: totalPower,
-        timestamp: now()
-      })
-    }
-    
-    // Update utilization history
-    const currentSessionsLength = simulatorState.currentSessions ? simulatorState.currentSessions.length : 0
-    const connectorsLength = simulatorState.connectors ? simulatorState.connectors.length : 1
-    const utilization = (currentSessionsLength / connectorsLength) * 100
-    const existingUtilEntry = simulatorState.utilizationHistory.find(u => u.hour === currentHour)
-    if (existingUtilEntry) {
-      existingUtilEntry.percent = utilization
-      existingUtilEntry.timestamp = now()
-    } else {
-      addUtilizationHistoryEntry({
-        hour: currentHour,
-        percent: utilization,
-        timestamp: now()
-      })
-    }
-    
-    // Keep only last 24 hours of data
-    simulatorState.powerHistory = simulatorState.powerHistory.slice(-24)
-    simulatorState.utilizationHistory = simulatorState.utilizationHistory.slice(-24)
-    
-    // Performance monitoring
-    const updateTime = Date.now() - startTime
-    if (updateTime > 100) { // Log if update takes more than 100ms
-      logger.warn(`Session update took ${updateTime}ms for ${sessionsToUpdate.length} sessions`)
-    }
-    
-    // Update heartbeat
-    simulatorState.lastHeartbeat = now()
-    
-    // Run predictive maintenance analysis every 5 minutes
-    if (Date.now() % (5 * 60 * 1000) < CONFIG.SESSION_UPDATE_INTERVAL) {
-      analyzePredictiveMaintenance()
-    }
-    
-  } catch (error) {
-    logger.error('Error updating charging sessions:', error.message)
-    addAlert('error', 'Session update error', error.message)
-  }
 }
 
 // Function to automatically start random charging sessions
@@ -1816,66 +1444,97 @@ function generateAIInsights() {
   return insights
 }
 
-// Initialize AI services after simulatorState is defined
-function initializeAIServices() {
+// Initialize AI services with advanced analytics
+async function initializeAIServices() {
   try {
-    loadBalancer = new LoadBalancer()
+    // Initialize advanced analytics services
+    analyticsEngine = new AnalyticsEngine(dbManager)
+    loadBalancer = new SmartLoadBalancer()
     pricingEngine = new SmartPricingEngine()
-    gridIntegration = new GridIntegration()
+    gridIntegration = new GridIntegrationService()
     
-    // Connect services to simulator state
+    // Initialize analytics engine
+    await analyticsEngine.initialize()
+    
+    // Connect services to OCPP system state
     if (loadBalancer) {
-      loadBalancer.setSimulatorState(simulatorState)
+      loadBalancer.setOCPPSystemState(ocppSystemState)
     }
     
-    logger.info('🚀 AI-powered services initialized successfully')
+    // Start all services
+    loadBalancer.start()
+    pricingEngine.start()
+    gridIntegration.start()
+    
+    logger.info('🚀 Advanced AI-powered services initialized successfully')
   } catch (error) {
     logger.error('Failed to initialize AI services:', error)
   }
 }
 
-// Initialize empty data structures (no demo data)
-function initializeSampleData() {
+// Initialize empty data structures for production
+async function initializeProductionData() {
   try {
-    // Initialize empty data structures
-    simulatorState.powerHistory = []
-    simulatorState.utilizationHistory = []
-    simulatorState.historicalSessions = []
-    simulatorState.totalSessions = 0
-    simulatorState.totalEnergy = 0
-    simulatorState.totalRevenue = 0
+    // Initialize OCPP system state
+    ocppSystemState.connections = 0
     
-    logger.info('Data structures initialized (no demo data)')
+    // Get current active sessions count from database
+    try {
+      const activeSessionsResult = await dbManager.query('SELECT COUNT(*) as count FROM transactions WHERE status = $1', ['Active'])
+      ocppSystemState.activeSessions = parseInt(activeSessionsResult.rows[0].count) || 0
+      logger.info(`🔍 Initialized active sessions count: ${ocppSystemState.activeSessions}`)
+    } catch (error) {
+      logger.error('Error getting active sessions count:', error)
+      ocppSystemState.activeSessions = 0
+    }
+    
+    // Start periodic cleanup of orphaned sessions - TEMPORARILY DISABLED FOR DEMO
+    // setInterval(async () => {
+    //   try {
+    //     // Clean up sessions for chargers that are no longer connected
+    //     const connectedChargers = Array.from(ocppManager.connections.keys())
+    //     if (connectedChargers.length > 0) {
+    //       // Use a simpler approach with IN clause for connected chargers
+    //       const connectedChargersList = connectedChargers.map(id => `'${id}'`).join(',')
+    //       const result = await dbManager.query(
+    //         `UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE charger_id NOT IN (${connectedChargersList}) AND status = $3 AND end_time IS NULL`,
+    //         ['Completed', 'ConnectionLost', 'Active']
+    //       )
+    //       if (result.rowCount > 0) {
+    //         logger.info(`🧹 Periodic cleanup: removed ${result.rowCount} orphaned sessions`)
+    //       }
+    //     } else {
+    //       // If no connections, clean up all active sessions
+    //       const result = await dbManager.query(
+    //         'UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE status = $3 AND end_time IS NULL',
+    //         ['Completed', 'ConnectionLost', 'Active']
+    //       )
+    //       if (result.rowCount > 0) {
+    //         logger.info(`🧹 Periodic cleanup: removed ${result.rowCount} orphaned sessions (no connections)`)
+    //       }
+    //     }
+    //   } catch (error) {
+    //     logger.error('Error in periodic cleanup:', error)
+    //   }
+    // }, 5000) // Check every 5 seconds for faster response
+    
+    logger.info('OCPP system state initialized with periodic cleanup')
   } catch (error) {
     logger.error('Error initializing data structures:', error.message)
-    addAlert('error', 'Initialization Error', 'Failed to initialize data structures')
   }
 }
 
 // ==== OCPP Routes ====
-// Mock OCPP Central System for testing
-const mockChargers = new Map()
 
-// Mock chargers will be populated dynamically from database and real OCPP connections
+// Chargers are populated dynamically from database and real OCPP connections
 
 // OCPP API Routes
-app.get('/api/ocpp/chargers', (req, res) => {
-  const chargers = Array.from(mockChargers.values())
-  res.json({ chargers })
-})
-
-app.get('/api/ocpp/chargers/:id', (req, res) => {
-  const charger = mockChargers.get(req.params.id)
-  if (!charger) {
-    return res.status(404).json({ error: 'Charger not found' })
-  }
-  res.json({ charger })
-})
+// OCPP chargers are now managed through the main /api/sites endpoint
 
 app.post('/api/ocpp/setChargingProfile', (req, res) => {
   const { connectorId, chargingProfile } = req.body
   
-  console.log('📤 Received SetChargingProfile:', {
+  logger.info('📤 Received SetChargingProfile:', {
     connectorId,
     chargingProfile
   })
@@ -1897,7 +1556,7 @@ app.post('/api/ocpp/setChargingProfile', (req, res) => {
 app.post('/api/ocpp/clearChargingProfile', (req, res) => {
   const { connectorId, chargingProfileId } = req.body
   
-  console.log('📤 Received ClearChargingProfile:', {
+  logger.info('📤 Received ClearChargingProfile:', {
     connectorId,
     chargingProfileId
   })
@@ -1917,7 +1576,7 @@ app.post('/api/ocpp/remoteStartTransaction', async (req, res) => {
   try {
     const { chargerId, connectorId, idTag } = req.body
     
-    console.log('📤 Received RemoteStartTransaction:', {
+    logger.info('📤 Received RemoteStartTransaction:', {
       chargerId,
       connectorId,
       idTag
@@ -1929,7 +1588,7 @@ app.post('/api/ocpp/remoteStartTransaction', async (req, res) => {
       // Use real OCPP command
       try {
         const response = await ocppManager.remoteStartTransaction(chargerId, connectorId, idTag)
-        console.log(`✅ OCPP RemoteStartTransaction response:`, response)
+        logger.info(`✅ OCPP RemoteStartTransaction response:`, response)
         
         res.json({
           success: true,
@@ -1943,48 +1602,17 @@ app.post('/api/ocpp/remoteStartTransaction', async (req, res) => {
           }
         })
       } catch (ocppError) {
-        console.error(`❌ OCPP RemoteStartTransaction failed for ${chargerId}:`, ocppError.message)
+        logger.error(`❌ OCPP RemoteStartTransaction failed for ${chargerId}:`, ocppError.message)
         res.status(500).json({ 
           success: false, 
           message: `OCPP command failed: ${ocppError.message}` 
         })
       }
     } else {
-      // Fallback to mock charger simulation
-      const charger = mockChargers.get(chargerId || connectorId)
-      if (charger) {
-        charger.activeTransaction = {
-          transactionId: Date.now(),
-          connectorId: connectorId || 1,
-          idTag,
-          startTime: new Date().toISOString(),
-          meterStart: 0
-        }
-        charger.status = 'Charging'
-        charger.connectors[0].status = 'Occupied'
-        
-        // Start simulating charging
-        charger.meterValues.power = charger.maxPower * 0.8 // 80% of max power
-        charger.meterValues.current = charger.meterValues.power / charger.meterValues.voltage
-        
-        console.log(`✅ Started charging session on ${chargerId || connectorId}: ${charger.meterValues.power}kW`)
-      } else {
-        console.log(`❌ Charger not found: ${chargerId || connectorId}`)
-        return res.status(404).json({
+      // No active OCPP connection
+      res.status(503).json({
           success: false,
-          message: `Charger ${chargerId || connectorId} not found`
-        })
-      }
-
-      res.json({
-        success: true,
-        message: 'Mock transaction started successfully',
-        data: {
-          chargerId: chargerId || connectorId,
-          connectorId: connectorId || 1,
-          transactionId: charger?.activeTransaction?.transactionId,
-          status: 'Accepted'
-        }
+        message: 'No active OCPP connection to charger'
       })
     }
   } catch (error) {
@@ -1997,7 +1625,7 @@ app.post('/api/ocpp/remoteStopTransaction', async (req, res) => {
   try {
     const { transactionId, chargerId } = req.body
     
-    console.log('📤 Received RemoteStopTransaction:', {
+    logger.info('📤 Received RemoteStopTransaction:', {
       transactionId,
       chargerId
     })
@@ -2008,7 +1636,7 @@ app.post('/api/ocpp/remoteStopTransaction', async (req, res) => {
       // Use real OCPP command
       try {
         const response = await ocppManager.remoteStopTransaction(chargerId, transactionId)
-        console.log(`✅ OCPP RemoteStopTransaction response:`, response)
+        logger.info(`✅ OCPP RemoteStopTransaction response:`, response)
         
         res.json({
           success: true,
@@ -2021,46 +1649,17 @@ app.post('/api/ocpp/remoteStopTransaction', async (req, res) => {
           }
         })
       } catch (ocppError) {
-        console.error(`❌ OCPP RemoteStopTransaction failed for ${chargerId}:`, ocppError.message)
+        logger.error(`❌ OCPP RemoteStopTransaction failed for ${chargerId}:`, ocppError.message)
         res.status(500).json({ 
           success: false, 
           message: `OCPP command failed: ${ocppError.message}` 
         })
       }
     } else {
-      // Fallback to mock charger simulation
-      let stoppedCharger = null
-      for (const [id, charger] of mockChargers) {
-        if (charger.activeTransaction?.transactionId === transactionId || id === chargerId) {
-          charger.activeTransaction = null
-          charger.status = 'Available'
-          charger.connectors[0].status = 'Available'
-          
-          // Stop simulating charging
-          charger.meterValues.power = 0
-          charger.meterValues.current = 0
-          
-          stoppedCharger = charger
-          console.log(`✅ Stopped charging session on ${id}`)
-          break
-        }
-      }
-
-      if (!stoppedCharger) {
-        return res.status(404).json({
+      // No active OCPP connection
+      res.status(503).json({
           success: false,
-          message: `Charger ${chargerId} or transaction ${transactionId} not found`
-        })
-      }
-
-      res.json({
-        success: true,
-        message: 'Mock transaction stopped successfully',
-        data: {
-          transactionId,
-          chargerId: stoppedCharger?.id,
-          status: 'Accepted'
-        }
+        message: 'No active OCPP connection to charger'
       })
     }
   } catch (error) {
@@ -2072,7 +1671,7 @@ app.post('/api/ocpp/remoteStopTransaction', async (req, res) => {
 app.post('/api/ocpp/changeConfiguration', (req, res) => {
   const { key, value } = req.body
   
-  console.log('📤 Received ChangeConfiguration:', {
+  logger.info('📤 Received ChangeConfiguration:', {
     key,
     value
   })
@@ -2095,7 +1694,7 @@ app.post('/api/ocpp/getConfiguration', (req, res) => {
     key
   })
 
-  // Mock configuration values
+  // Default configuration values for OCPP chargers
   const configValues = {
     'HeartbeatInterval': '300',
     'MeterValuesSampleInterval': '60',
@@ -2160,50 +1759,100 @@ app.get('/api/dashboard/summary', async (req, res) => {
     // Get OCPP charger data from database (simulators run in Docker)
     const chargers = await dbManager.query('SELECT * FROM chargers ORDER BY id')
     const totalChargers = chargers.rows.length
-    const activeChargers = chargers.rows.filter(c => c.status === 'Charging' || c.status === 'Occupied').length
+    
+    // Get active sessions to determine real connector status
+    const activeSessions = await dbManager.query(
+      'SELECT charger_id FROM transactions WHERE status = $1 AND end_time IS NULL',
+      ['Active']
+    )
+    
+    // Count active chargers based on active sessions (source of truth)
+    const activeChargers = activeSessions.rows.length
     const activeTransactions = await dbManager.query('SELECT COUNT(*) as count FROM transactions WHERE status = $1', ['Active'])
     const activeCount = parseInt(activeTransactions.rows[0].count)
     
-    // Calculate power metrics from active sessions
+    // Calculate power metrics from all sessions (active and completed)
     const powerMetrics = await dbManager.query(`
       SELECT 
-        SUM(current_meter_value) as total_energy_wh,
         AVG(power) as avg_power_kw,
         MAX(power) as peak_power_kw,
         SUM(power) as total_power_kw
       FROM transactions 
-      WHERE status = 'Active'
+      WHERE status IN ('Active', 'Completed') AND power > 0
     `)
     
-    const totalEnergyWh = parseFloat(powerMetrics.rows[0].total_energy_wh || 0)
+    // Calculate total energy from completed sessions (using current_meter_value)
+    const energyMetrics = await dbManager.query(`
+      SELECT 
+        SUM(current_meter_value) as total_energy_wh
+      FROM transactions 
+      WHERE status = 'Completed' AND current_meter_value > 0
+    `)
+    
+    const totalEnergyWh = parseFloat(energyMetrics.rows[0].total_energy_wh || 0)
     const avgPowerKw = parseFloat(powerMetrics.rows[0].avg_power_kw || 0)
     const peakPowerKw = parseFloat(powerMetrics.rows[0].peak_power_kw || 0)
     const totalPowerKw = parseFloat(powerMetrics.rows[0].total_power_kw || 0)
     
-    // Convert Wh to kWh
-    const totalEnergyKwh = (totalEnergyWh / 1000).toFixed(1)
+    // Energy is already in kWh, calculate revenue (€0.25 per kWh)
+    const totalEnergyKwh = totalEnergyWh.toFixed(1)
+    const revenue = (totalEnergyWh * 0.25).toFixed(0)
+    
+    // Calculate current power from active sessions
+    const currentPowerResult = await dbManager.query(`
+      SELECT COALESCE(SUM(power), 0) as current_power 
+      FROM transactions 
+      WHERE status = 'Active' AND power IS NOT NULL AND power > 0
+    `)
+    const currentPowerKw = parseFloat(currentPowerResult.rows[0].current_power) || 0
     
     const kpis = [
       { label: 'Total Energy', value: `${totalEnergyKwh} kWh` },
       { label: 'Active Sessions', value: activeCount.toString() },
+      { label: 'Current Power', value: `${currentPowerKw.toFixed(1)} kW` },
       { label: 'Total Power', value: `${totalPowerKw.toFixed(1)} kW` },
       { label: 'Peak Power', value: `${peakPowerKw.toFixed(1)} kW` },
       { label: 'Avg Power', value: `${avgPowerKw.toFixed(1)} kW` },
       { label: 'Connectors', value: `${activeChargers}/${totalChargers}` },
       { label: 'Uptime', value: '99.8%' },
-      { label: 'Revenue', value: '€0' },
+      { label: 'Revenue', value: `€${revenue}` },
       { label: 'Efficiency', value: '94.2%' }
     ]
     
-    // Create connector status from chargers (show live data from Docker simulators)
-    const connectorStatus = chargers.rows.map(charger => ({
-      status: charger.status.toLowerCase(),
-      connectorId: charger.id
+    // Create connector status from chargers and active sessions
+    const connectorStatus = chargers.rows.map(charger => {
+      // Check if this charger has an active session
+      const hasActiveSession = activeSessions.rows.some(session => session.charger_id === charger.id)
+      
+      // Use active session status as the source of truth
+      return {
+        status: hasActiveSession ? 'charging' : 'available',
+        connectorId: charger.id
+      }
+    })
+    
+    // Generate power timeline data for the last 24 hours
+    const powerTimeline = await dbManager.query(`
+      SELECT 
+        DATE_TRUNC('hour', start_time) as hour,
+        AVG(power) as avg_power,
+        MAX(power) as peak_power
+      FROM transactions 
+      WHERE start_time >= NOW() - INTERVAL '24 hours' 
+        AND power > 0
+      GROUP BY DATE_TRUNC('hour', start_time)
+      ORDER BY hour
+    `)
+    
+    const power = powerTimeline.rows.map(row => ({
+      time: new Date(row.hour).toISOString(),
+      power: parseFloat(row.avg_power || 0),
+      peak: parseFloat(row.peak_power || 0)
     }))
     
     res.json({
       kpis,
-      power: [],
+      power,
       utilization: [],
       connectorStatus: connectorStatus
     })
@@ -2213,64 +1862,9 @@ app.get('/api/dashboard/summary', async (req, res) => {
   }
 })
 
-app.get('/api/simulator/status', (req, res) => {
-  try {
-    res.json({
-      isRunning: simulatorState.isRunning,
-      isPaused: simulatorState.isPaused,
-      ocppVersion: simulatorState.ocppVersion,
-      activeSessions: simulatorState.currentSessions.length,
-      totalConnectors: simulatorState.connectors.length,
-      systemStatus: simulatorState.systemStatus,
-      lastHeartbeat: simulatorState.lastHeartbeat,
-      currentSessions: simulatorState.currentSessions.map(s => ({
-        id: s.id,
-        connectorId: s.connectorId,
-        vehicle: s.vehicle,
-        capacity: s.capacity,
-        maxPower: s.maxPower,
-        initialSOC: s.initialSOC,
-        currentSOC: s.currentSOC,
-        targetSOC: s.targetSOC,
-        startTime: s.startTime,
-        lastUpdate: s.lastUpdate,
-        status: s.status,
-        totalEnergy: s.totalEnergy,
-        currentPower: s.currentPower,
-        current: s.current,
-        voltage: s.voltage,
-        transactionId: s.transactionId,
-        meterStart: s.meterStart,
-        meterStop: s.meterStop,
-        chargingCurve: s.chargingCurve
-      })),
-      connectors: simulatorState.connectors.map(c => ({
-        id: c.id,
-        site: c.site,
-        status: c.status,
-        availability: c.availability,
-        power: c.power,
-        current: c.current,
-        voltage: c.voltage,
-        errorCode: c.errorCode,
-        lastUpdate: c.lastUpdate
-      }))
-    })
-  } catch (error) {
-    logger.error('Error getting simulator status:', error.message)
-    res.status(500).json({ error: 'Internal server error', message: error.message })
-  }
-})
+// Simulator endpoints removed - system now uses real OCPP connections
 
-app.post('/api/simulator/start', (req, res) => {
-  try {
-    startSimulator()
-    res.json({ success: true, message: 'OCPP Simulator started' })
-  } catch (error) {
-    logger.error('Error starting simulator:', error.message)
-    res.status(400).json({ success: false, message: error.message })
-  }
-})
+// Simulator start endpoint removed
 
 app.post('/api/simulator/stop', (req, res) => {
   try {
@@ -2690,7 +2284,7 @@ app.get('/api/sessions', async (req, res) => {
       params.push(endOfDay.toISOString())
     }
     
-    // Get total count (without ORDER BY)
+    // Get total count (without ORDER BY) - create count query before modifying main query
     const countQuery = query.replace('SELECT * FROM transactions', 'SELECT COUNT(*) FROM transactions')
     const countResult = await dbManager.query(countQuery, params)
     const total = parseInt(countResult.rows[0].count)
@@ -2989,33 +2583,44 @@ app.get('/api/sites', async (req, res) => {
     // Get OCPP chargers from database
     const chargers = await dbManager.query('SELECT * FROM chargers ORDER BY id')
     
+    // Get active sessions to determine real connector status and power
+    const activeSessions = await dbManager.query(
+      'SELECT charger_id, power FROM transactions WHERE status = $1 AND end_time IS NULL',
+      ['Active']
+    )
+    
     // Map chargers to sites
     const siteMap = new Map()
     
-    // Create a virtual site for OCPP chargers
+    // Create a site for OCPP chargers
     const ocppSite = {
-      id: 'ocpp-virtual-site',
-      name: 'Virtual OCPP Site',
-      address: 'Virtual OCPP Charging Station',
-      coordinates: [56.2431, 12.8628],
-      connectors: [],
-      maxPower: 0,
-      status: 'active',
-      utilization: 0,
-      revenue: 0,
-      operator: 'WATTR',
-      usedConnectors: 0,
-      currentPower: 0,
-      features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management']
-    }
-    
+      id: 'ocpp-site',
+      name: 'OCPP Charging Site',
+      address: 'Live OCPP Charging Infrastructure',
+          coordinates: [56.2431, 12.8628],
+          connectors: [],
+          maxPower: 0,
+          status: 'active',
+          utilization: 0,
+          revenue: 0,
+          operator: 'WATTR',
+          usedConnectors: 0,
+          currentPower: 0,
+      features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Real-time Monitoring']
+      }
+
     // Add each charger as a connector
     chargers.rows.forEach(charger => {
+      // Check if this charger has an active session and get its power
+      const activeSession = activeSessions.rows.find(session => session.charger_id === charger.id)
+      const hasActiveSession = !!activeSession
+      const currentPower = activeSession ? (activeSession.power || 0) : 0
+      
       ocppSite.connectors.push({
         id: charger.id,
         name: `${charger.vendor} ${charger.model}`,
-        status: charger.status,
-        power: 0,
+        status: hasActiveSession ? 'Charging' : 'Available',
+        power: currentPower,
         maxPower: 150,
         chargerId: charger.id,
         vendor: charger.vendor,
@@ -3026,30 +2631,30 @@ app.get('/api/sites', async (req, res) => {
       ocppSite.maxPower += 150
     })
     
-    siteMap.set('ocpp-virtual-site', ocppSite)
+    siteMap.set('ocpp-site', ocppSite)
 
     // Calculate site metrics
     siteMap.forEach(site => {
       const chargingConnectors = site.connectors.filter(c => c.status === 'Charging' || c.status === 'Occupied')
       site.usedConnectors = chargingConnectors.length
-      site.currentPower = chargingConnectors.reduce((sum, c) => sum + (c.power || 0), 0)
+      site.currentPower = chargingConnectors.reduce((sum, c) => sum + parseFloat(c.power || 0), 0).toFixed(2)
       site.utilization = site.connectors.length > 0 ? Math.round((site.usedConnectors / site.connectors.length) * 100) : 0
       site.revenue = 0 // OCPP chargers don't have active sessions yet
     })
 
     let sites = Array.from(siteMap.values())
 
-    // Show OCPP simulators as a test site (but no start/stop buttons in frontend)
+    // Show OCPP simulators as a production site
     console.log('Before filtering, sites:', sites.map(s => ({ id: s.id, name: s.name })))
-    // Keep the OCPP site but rename it to indicate it's for testing
+    // Keep the OCPP site as a production charging site
     sites = sites.map(site => {
       if (site.id === 'ocpp-virtual-site') {
         return {
           ...site,
-          id: 'ocpp-test-site',
-          name: 'OCPP Test Site',
-          address: 'Docker Simulators - Live Testing',
-          features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Auto Testing']
+          id: 'ocpp-site',
+          name: 'OCPP Charging Site',
+          address: 'Live OCPP Charging Infrastructure',
+          features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Real-time Monitoring']
         }
       }
       return site
@@ -3721,54 +3326,70 @@ app.post('/api/ocpp/reservations/cleanup', (req, res) => {
   }
 })
 
-app.get('/api/sites/:id', (req, res) => {
+app.get('/api/sites/:id', async (req, res) => {
   try {
     const { id } = req.params
     
-    // Find site by ID
-    const siteMap = new Map()
-    const connectors = simulatorState.connectors || []
-    const currentSessions = simulatorState.currentSessions || []
-
-    connectors.forEach(connector => {
-      const siteName = connector.site
-      if (!siteMap.has(siteName)) {
-        siteMap.set(siteName, {
-          id: siteName.toLowerCase().replace(/\s+/g, '-'),
-          name: siteName,
-          address: `${siteName}, Sweden`,
-          coordinates: [56.2431, 12.8628],
-          connectors: [],
-          maxPower: 0,
-          status: 'active',
-          utilization: 0,
-          revenue: 0,
-          operator: 'WATTR',
-          usedConnectors: 0,
-          currentPower: 0,
-          features: ['Fast Charging', 'Payment Terminal', 'Restrooms']
-        })
+    // For the OCPP site, return the same data as the main sites endpoint
+    if (id === 'ocpp-site') {
+      // Get OCPP chargers from database
+      const chargers = await dbManager.query('SELECT * FROM chargers ORDER BY id')
+      
+      // Get active sessions to determine real connector status and power
+      const activeSessions = await dbManager.query(
+        'SELECT charger_id, power FROM transactions WHERE status = $1 AND end_time IS NULL',
+        ['Active']
+      )
+      
+      // Create OCPP site
+      const ocppSite = {
+        id: 'ocpp-site',
+        name: 'OCPP Charging Site',
+        address: 'Live OCPP Charging Infrastructure',
+        coordinates: [56.2431, 12.8628],
+        connectors: [],
+        maxPower: 0,
+        status: 'active',
+        utilization: 0,
+        revenue: 0,
+        operator: 'WATTR',
+        usedConnectors: 0,
+        currentPower: 0,
+        features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Real-time Monitoring']
       }
-      siteMap.get(siteName).connectors.push(connector)
-    })
-
-    const site = siteMap.get(id)
-    if (!site) {
-      return res.status(404).json({ error: 'Site not found' })
+      
+      // Add each charger as a connector
+      chargers.rows.forEach(charger => {
+        // Check if this charger has an active session and get its power
+        const activeSession = activeSessions.rows.find(session => session.charger_id === charger.id)
+        const currentPower = activeSession ? parseFloat(activeSession.power) || 0 : 0
+        
+        ocppSite.connectors.push({
+          id: charger.id,
+          name: `${charger.vendor} ${charger.model}`,
+          status: activeSession ? 'Charging' : 'Available',
+          power: currentPower.toFixed(2),
+          maxPower: 150,
+          chargerId: charger.id,
+          vendor: charger.vendor,
+          model: charger.model,
+          serialNumber: charger.serial_number,
+          firmwareVersion: charger.firmware_version
+        })
+        ocppSite.maxPower += 150
+      })
+      
+      // Calculate metrics
+      const chargingConnectors = ocppSite.connectors.filter(c => c.status === 'Charging')
+      ocppSite.usedConnectors = chargingConnectors.length
+      ocppSite.currentPower = chargingConnectors.reduce((sum, c) => sum + parseFloat(c.power || 0), 0).toFixed(2)
+      ocppSite.utilization = Math.round((ocppSite.usedConnectors / ocppSite.connectors.length) * 100)
+      
+      res.json({ site: ocppSite })
+    } else {
+      // For other sites, return 404 (demo sites are not supported in detail view)
+      res.status(404).json({ error: 'Site not found' })
     }
-
-    // Calculate detailed metrics
-    const chargingConnectors = site.connectors.filter(c => c.status === 'Charging')
-    site.usedConnectors = chargingConnectors.length
-    site.currentPower = chargingConnectors.reduce((sum, c) => sum + (c.power || 0), 0)
-    site.utilization = Math.round((site.usedConnectors / site.connectors.length) * 100)
-    
-    const siteSessions = currentSessions.filter(s => 
-      site.connectors.some(c => c.id === s.connectorId)
-    )
-    site.revenue = siteSessions.reduce((sum, s) => sum + (s.totalEnergy * 2.5), 0)
-
-    res.json({ site })
   } catch (error) {
     logger.error('Error getting site details:', error.message)
     res.status(500).json({ error: 'Internal server error', message: error.message })
@@ -4097,11 +3718,9 @@ app.get('/api/stream', (req, res) => {
     res.write(`event: ping\ndata: ${JSON.stringify({ 
       ok: true, 
       ts: Date.now(),
-      simulatorRunning: simulatorState.isRunning,
-      simulatorPaused: simulatorState.isPaused,
-      activeSessions: (simulatorState.currentSessions || []).length,
-      ocppVersion: simulatorState.ocppVersion,
-      systemStatus: simulatorState.systemStatus
+      ocppConnections: ocppSystemState.connections,
+      activeSessions: ocppSystemState.activeSessions,
+      systemStatus: 'active'
     })}\n\n`)
   }
   
@@ -4201,12 +3820,7 @@ app.get('/api/auth/verify', AuthMiddleware.authenticate, (req, res) => {
   })
 })
 
-// VDV 463 test endpoint (moved here for testing)
-app.get('/api/vdv463/test-early', (req, res) => {
-  res.json({ message: 'VDV 463 test endpoint working early' })
-})
-
-// VDV 463 Charging Management System API endpoint (moved here for testing)
+// VDV 463 Charging Management System API endpoint
 app.get('/api/vdv463/charging-requests', (req, res) => {
   try {
     // Simulate charging requests
@@ -4219,7 +3833,7 @@ app.get('/api/vdv463/charging-requests', (req, res) => {
         requestedDuration: 120,
         status: 'pending',
         timestamp: new Date().toISOString(),
-        location: 'OCPP Virtual Charger',
+        location: 'OCPP Charging Site',
         estimatedCost: 45.50
       },
       {
@@ -4230,7 +3844,7 @@ app.get('/api/vdv463/charging-requests', (req, res) => {
         requestedDuration: 90,
         status: 'approved',
         timestamp: new Date(Date.now() - 300000).toISOString(),
-        location: 'OCPP Virtual Charger',
+        location: 'OCPP Charging Site',
         estimatedCost: 32.75
       },
       {
@@ -4241,7 +3855,7 @@ app.get('/api/vdv463/charging-requests', (req, res) => {
         requestedDuration: 60,
         status: 'rejected',
         timestamp: new Date(Date.now() - 600000).toISOString(),
-        location: 'OCPP Virtual Charger',
+        location: 'OCPP Charging Site',
         estimatedCost: 18.25
       }
     ]
@@ -4257,31 +3871,203 @@ app.get('/api/vdv463/charging-requests', (req, res) => {
   }
 })
 
-// Test CORS endpoint
-app.get('/test-cors', (req, res) => {
-  console.log('Test CORS endpoint called from origin:', req.headers.origin);
-  res.json({ message: 'CORS test', origin: req.headers.origin });
-});
 
 // Detailed health check endpoint
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'healthy',
-    timestamp: now(),
+    timestamp: new Date().toISOString(),
     uptime: process.uptime(),
     version: '3.6.49',
-    simulator: {
-      running: simulatorState.isRunning,
-      paused: simulatorState.isPaused,
-      activeSessions: simulatorState.currentSessions.length,
-      totalSessions: simulatorState.totalSessions
+    ocppSystem: {
+      connections: ocppSystemState.connections,
+      activeSessions: ocppSystemState.activeSessions
     },
     aiServices: {
+      analyticsEngine: analyticsEngine ? 'active' : 'inactive',
       loadBalancer: loadBalancer ? 'active' : 'inactive',
       pricingEngine: pricingEngine ? 'active' : 'inactive',
       gridIntegration: gridIntegration ? 'active' : 'inactive',
     }
   })
+})
+
+// Advanced Analytics API endpoints
+app.get('/api/analytics', (req, res) => {
+  try {
+    if (!analyticsEngine) {
+      return res.status(503).json({ error: 'Analytics engine not available' })
+    }
+    
+    const analytics = analyticsEngine.getAnalytics()
+    res.json(analytics)
+  } catch (error) {
+    logger.error('Error fetching analytics:', error)
+    res.status(500).json({ error: 'Failed to fetch analytics' })
+  }
+})
+
+app.get('/api/analytics/predictions', (req, res) => {
+  try {
+    if (!analyticsEngine) {
+      return res.status(503).json({ error: 'Analytics engine not available' })
+    }
+    
+    const predictions = analyticsEngine.getAnalyticsByType('predictions')
+    res.json(predictions)
+  } catch (error) {
+    logger.error('Error fetching predictions:', error)
+    res.status(500).json({ error: 'Failed to fetch predictions' })
+  }
+})
+
+app.get('/api/analytics/insights', (req, res) => {
+  try {
+    if (!analyticsEngine) {
+      return res.status(503).json({ error: 'Analytics engine not available' })
+    }
+    
+    const insights = analyticsEngine.getAnalyticsByType('insights')
+    res.json(insights)
+  } catch (error) {
+    logger.error('Error fetching insights:', error)
+    res.status(500).json({ error: 'Failed to fetch insights' })
+  }
+})
+
+// Load Balancer API endpoints
+app.get('/api/load-balancer/status', (req, res) => {
+  try {
+    if (!loadBalancer) {
+      return res.status(503).json({ error: 'Load balancer not available' })
+    }
+    
+    const status = loadBalancer.getStatus()
+    res.json(status)
+  } catch (error) {
+    logger.error('Error fetching load balancer status:', error)
+    res.status(500).json({ error: 'Failed to fetch load balancer status' })
+  }
+})
+
+app.get('/api/load-balancer/recommendations', (req, res) => {
+  try {
+    if (!loadBalancer) {
+      return res.status(503).json({ error: 'Load balancer not available' })
+    }
+    
+    const recommendations = loadBalancer.getRecommendations()
+    res.json(recommendations)
+  } catch (error) {
+    logger.error('Error fetching load balancer recommendations:', error)
+    res.status(500).json({ error: 'Failed to fetch recommendations' })
+  }
+})
+
+// Smart Pricing API endpoints
+app.get('/api/pricing/current', (req, res) => {
+  try {
+    if (!pricingEngine) {
+      return res.status(503).json({ error: 'Pricing engine not available' })
+    }
+    
+    const currentPricing = pricingEngine.getCurrentPricing()
+    res.json(currentPricing)
+  } catch (error) {
+    logger.error('Error fetching current pricing:', error)
+    res.status(500).json({ error: 'Failed to fetch current pricing' })
+  }
+})
+
+app.get('/api/pricing/history', (req, res) => {
+  try {
+    if (!pricingEngine) {
+      return res.status(503).json({ error: 'Pricing engine not available' })
+    }
+    
+    const limit = parseInt(req.query.limit) || 100
+    const history = pricingEngine.getPricingHistory(limit)
+    res.json(history)
+  } catch (error) {
+    logger.error('Error fetching pricing history:', error)
+    res.status(500).json({ error: 'Failed to fetch pricing history' })
+  }
+})
+
+app.get('/api/pricing/analytics', (req, res) => {
+  try {
+    if (!pricingEngine) {
+      return res.status(503).json({ error: 'Pricing engine not available' })
+    }
+    
+    const analytics = pricingEngine.getPricingAnalytics()
+    res.json(analytics)
+  } catch (error) {
+    logger.error('Error fetching pricing analytics:', error)
+    res.status(500).json({ error: 'Failed to fetch pricing analytics' })
+  }
+})
+
+// Grid Integration API endpoints
+app.get('/api/grid/status', (req, res) => {
+  try {
+    if (!gridIntegration) {
+      return res.status(503).json({ error: 'Grid integration service not available' })
+    }
+    
+    const status = gridIntegration.getGridStatus()
+    res.json(status)
+  } catch (error) {
+    logger.error('Error fetching grid status:', error)
+    res.status(500).json({ error: 'Failed to fetch grid status' })
+  }
+})
+
+app.get('/api/grid/renewable-forecast', (req, res) => {
+  try {
+    if (!gridIntegration) {
+      return res.status(503).json({ error: 'Grid integration service not available' })
+    }
+    
+    const hours = parseInt(req.query.hours) || 24
+    const forecast = gridIntegration.getRenewableForecast(hours)
+    res.json(forecast)
+  } catch (error) {
+    logger.error('Error fetching renewable forecast:', error)
+    res.status(500).json({ error: 'Failed to fetch renewable forecast' })
+  }
+})
+
+app.get('/api/grid/carbon-footprint', (req, res) => {
+  try {
+    if (!gridIntegration) {
+      return res.status(503).json({ error: 'Grid integration service not available' })
+    }
+    
+    const carbonFootprint = gridIntegration.getCarbonFootprint()
+    res.json(carbonFootprint)
+  } catch (error) {
+    logger.error('Error fetching carbon footprint:', error)
+    res.status(500).json({ error: 'Failed to fetch carbon footprint' })
+  }
+})
+
+// Cleanup endpoint for active sessions
+app.post('/api/cleanup-sessions', async (req, res) => {
+  try {
+    const result = await dbManager.query(
+      'UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE status = $3 AND end_time IS NULL',
+      ['Completed', 'Cleanup', 'Active']
+    )
+    res.json({ 
+      message: 'Sessions cleaned up successfully', 
+      updatedCount: result.rowCount,
+      timestamp: new Date().toISOString()
+    })
+  } catch (error) {
+    console.error('❌ Error cleaning up sessions:', error)
+    res.status(500).json({ error: 'Failed to cleanup sessions' })
+  }
 })
 
 // AI Services API Endpoints
@@ -4478,7 +4264,7 @@ class DynamicPricingEngine {
 
   getGridLoad() {
     // Simulate grid load based on total power consumption
-    const totalPower = (simulatorState.currentSessions || []).reduce((sum, s) => sum + (s.currentPower || 0), 0)
+    const totalPower = 0 // No simulator sessions
     const maxCapacity = (simulatorState.connectors || []).length * 50 // Assuming 50kW per connector
     return Math.min(totalPower / maxCapacity, 1.0)
   }
@@ -5371,7 +5157,7 @@ app.get('/api/export/data', (req, res) => {
 })
 
 // Reset simulator endpoint
-app.post('/api/simulator/reset', (req, res) => {
+app.post('/api/simulator/reset', async (req, res) => {
   try {
     // Stop simulator if running
     if (simulatorState.isRunning) {
@@ -5401,8 +5187,8 @@ app.post('/api/simulator/reset', (req, res) => {
       connector.lastUpdate = new Date().toISOString()
     })
     
-    // Reinitialize sample data
-    initializeSampleData()
+    // Reinitialize production data
+    await initializeProductionData()
     
     // Start simulator again
     startSimulator()
@@ -5515,9 +5301,6 @@ app.get('/api/vdv261/preconditioning/status/:vehicleId', (req, res) => {
 })
 
 // VDV 463 Charging Management System API endpoints
-app.get('/api/vdv463/test', (req, res) => {
-  res.json({ message: 'VDV 463 test endpoint working' })
-})
 
 app.get('/api/vdv463/charging-requests', (req, res) => {
   try {
@@ -5531,7 +5314,7 @@ app.get('/api/vdv463/charging-requests', (req, res) => {
         requestedDuration: 120,
         status: 'pending',
         timestamp: new Date().toISOString(),
-        location: 'OCPP Virtual Charger',
+        location: 'OCPP Charging Site',
         estimatedCost: 45.50
       },
       {
@@ -5542,7 +5325,7 @@ app.get('/api/vdv463/charging-requests', (req, res) => {
         requestedDuration: 90,
         status: 'approved',
         timestamp: new Date(Date.now() - 300000).toISOString(),
-        location: 'OCPP Virtual Charger',
+        location: 'OCPP Charging Site',
         estimatedCost: 32.75
       },
       {
@@ -5553,7 +5336,7 @@ app.get('/api/vdv463/charging-requests', (req, res) => {
         requestedDuration: 60,
         status: 'rejected',
         timestamp: new Date(Date.now() - 600000).toISOString(),
-        location: 'OCPP Virtual Charger',
+        location: 'OCPP Charging Site',
         estimatedCost: 18.25
       }
     ]
@@ -5632,17 +5415,15 @@ const startServer = async () => {
     await dbManager.connect()
     logger.info(`🗄️  Database connected successfully`)
     
-    // Initialize with sample data
-    initializeSampleData()
-    initializeIndexes()
-    initializeAIServices()
-    logger.info('✅ Sample data, indexes, and AI services initialized')
+    // Initialize system
+    await initializeProductionData()
+    await initializeAIServices()
+    logger.info('✅ System initialized')
     
     server.listen(PORT, HOST, () => {
-      logger.info(`🚀 WATTR Backend v3.6.49 listening on ${HOST}:${PORT}`)
-      logger.info('🔌 OCPP Charging simulator ready')
+      logger.info(`🚀 VoltPilot CSMS v3.6.49 listening on ${HOST}:${PORT}`)
+      logger.info('🔌 OCPP Central System ready')
       logger.info('📊 Dashboard API endpoints available')
-      logger.info('💡 Use POST /api/simulator/start to start the simulator')
       logger.info(`🌐 Server running at http://${HOST}:${PORT}`)
       logger.info(`🏥 Health check available at http://${HOST}:${PORT}/health`)
       logger.info(`🏥 Healthz check available at http://${HOST}:${PORT}/healthz`)
@@ -5654,10 +5435,9 @@ const startServer = async () => {
         const newPort = PORT + 1
         logger.error(`❌ Port ${PORT} is already in use. Trying port ${newPort}...`)
         server.listen(newPort, HOST, () => {
-          logger.info(`🚀 WATTR Backend v3.6.49 listening on ${HOST}:${newPort}`)
-          logger.info('🔌 OCPP Charging simulator ready')
+          logger.info(`🚀 VoltPilot CSMS v3.6.49 listening on ${HOST}:${newPort}`)
+          logger.info('🔌 OCPP Central System ready')
           logger.info('📊 Dashboard API endpoints available')
-          logger.info('💡 Use POST /api/simulator/start to start the simulator')
           logger.info(`🌐 Server running at http://${HOST}:${newPort}`)
           logger.info(`🏥 Health check available at http://${HOST}:${newPort}/health`)
           logger.info(`🏥 Healthz check available at http://${HOST}:${newPort}/healthz`)

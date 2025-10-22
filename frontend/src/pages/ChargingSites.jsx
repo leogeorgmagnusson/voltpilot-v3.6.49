@@ -3,7 +3,9 @@ import { FiMapPin, FiZap, FiUsers, FiTrendingUp, FiSearch, FiRefreshCw, FiList, 
 import { useTheme } from '../App'
 import { useUser } from '../contexts/UserContext'
 import SettingsButton from '../components/SettingsButton'
-import { getApiUrl } from '../utils/api'
+import { getApiUrl, apiCallWithBackoff } from '../utils/api'
+import { normalizeSite } from '../utils/normalize'
+import { createLiveEvents } from '../utils/liveEvents'
 
 export default function ChargingSites({ onSiteClick }) {
   const { isDark } = useTheme()
@@ -19,8 +21,7 @@ export default function ChargingSites({ onSiteClick }) {
 
   // Helper functions to calculate connector statistics from new data structure
   const getSiteConnectorStats = (site) => {
-    // Handle API structure (site.connectors) and legacy structure (site.satellites)
-    const connectors = site.connectors || (site.satellites && site.satellites.flatMap(satellite => satellite.connectors || [])) || []
+    const connectors = Array.isArray(site.connectors) ? site.connectors : []
     
     let total = 0
     let used = 0
@@ -42,8 +43,7 @@ export default function ChargingSites({ onSiteClick }) {
 
   // Helper function to ensure activeSessions matches actual charging connectors
   const getActualActiveSessions = (site) => {
-    // Handle API structure (site.connectors) and legacy structure (site.satellites)
-    const connectors = site.connectors || (site.satellites && site.satellites.flatMap(satellite => satellite.connectors || [])) || []
+    const connectors = Array.isArray(site.connectors) ? site.connectors : []
     
     let activeSessions = 0
     connectors.forEach(connector => {
@@ -56,8 +56,7 @@ export default function ChargingSites({ onSiteClick }) {
   }
 
   const getSiteCurrentPower = (site) => {
-    // Handle API structure (site.connectors) and legacy structure (site.satellites)
-    const connectors = site.connectors || (site.satellites && site.satellites.flatMap(satellite => satellite.connectors || [])) || []
+    const connectors = Array.isArray(site.connectors) ? site.connectors : []
     
     let currentPower = 0
     connectors.forEach(connector => {
@@ -73,8 +72,7 @@ export default function ChargingSites({ onSiteClick }) {
 
   // Determine overall site status based on individual charger statuses
   const getSiteStatusFromChargers = (site) => {
-    // Handle API structure (site.connectors) and legacy structure (site.satellites)
-    const connectors = site.connectors || (site.satellites && site.satellites.flatMap(satellite => satellite.connectors || [])) || []
+    const connectors = Array.isArray(site.connectors) ? site.connectors : []
     
     if (connectors.length === 0) return 'offline'
     
@@ -112,37 +110,19 @@ export default function ChargingSites({ onSiteClick }) {
       
       // Try to fetch real data from API
       try {
-        const response = await fetch(`${getApiUrl('api/sites')}`)
+        const response = await apiCallWithBackoff('/api/sites')
         if (response.ok) {
           const data = await response.json()
           console.log('Loading ChargingSites with real data:', data.sites)
           console.log('API site names:', data.sites?.map(site => site.name))
           
-          // Check if the API returned valid site data with correct names
-          if (data.sites && data.sites.length > 0 && data.sites[0].name) {
-            // Check if the names are the correct ones we expect
-            const expectedNames = ['OCPP Charging Site', 'OCPP Test Site', 'OCPP Virtual Charger', 'Virtual']
-            const apiNames = data.sites.map(site => site.name)
-            const hasCorrectNames = expectedNames.some(expectedName => 
-              apiNames.includes(expectedName)
-            )
-            
-            if (hasCorrectNames) {
-              console.log('API has correct site names, using API data')
-              setSites(data.sites)
-              return
-            } else {
-              console.log('API has wrong site names:', apiNames)
-              setSites([])
-            }
-          } else {
-            console.log('API returned invalid site data')
-            setSites([])
-          }
+          // Normalize sites; avoid any name/ID assumptions
+          const sites = Array.isArray(data.sites) ? data.sites.map(normalizeSite) : []
+          setSites(sites)
+          return
         }
       } catch (apiError) {
         console.error('API not available:', apiError.message)
-        // Production mode - no fallback data
         setSites([])
         return
       }
@@ -159,13 +139,14 @@ export default function ChargingSites({ onSiteClick }) {
   // Fetch live data for all sites from API
   const fetchLiveSiteData = useCallback(async () => {
     try {
-      const response = await fetch(getApiUrl('/api/sites'))
+      const response = await apiCallWithBackoff('/api/sites')
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}: ${response.statusText}`)
       }
       
       const data = await response.json()
       console.log('Fetched live site data from API:', data)
+      const normalizedSites = (Array.isArray(sites) ? sites : []).map(normalizeSite)
       
       // Always update connector statuses with live data from API
       // This works with both API data and legacy data structures
@@ -173,55 +154,24 @@ export default function ChargingSites({ onSiteClick }) {
       
       setSites(prevSites => {
         return prevSites.map(site => {
-          // Find connectors for this site
-          const siteConnectorIds = getSiteConnectorIds(site.id)
-          const siteConnectors = data.connectors ? data.connectors.filter(connector => 
-            siteConnectorIds.includes(connector.id)
-          ) : []
-          
-          // Update connector statuses with live data
-          const updatedSatellites = site.satellites ? site.satellites.map((satellite, satelliteIndex) => ({
-            ...satellite,
-            connectors: satellite.connectors ? satellite.connectors.map((connector, connectorIndex) => {
-              // Map satellite connector to numeric connector ID
-              // Each satellite has 1 connector, so we map directly by satellite index
-              const numericConnectorId = siteConnectorIds[satelliteIndex]
-              const liveConnector = siteConnectors.find(sc => sc.id === numericConnectorId)
-              
-              if (liveConnector) {
-                // Update with live data from API
-                return {
-                  ...connector,
-                  status: liveConnector.status,
-                  power: liveConnector.power || 0
-                }
-              } else {
-                // If no live data available, reset to Available
-                return {
-                  ...connector,
-                  status: 'Available',
-                  power: 0,
-                  vehicle: null,
-                  soc: null,
-                  energy: 0
-                }
-              }
-              return connector
-            }) : satellite.connectors
-          })) : site.satellites
-          
-          // Calculate live statistics with updated data
-          const liveStats = getSiteConnectorStats({ ...site, satellites: updatedSatellites })
-          const livePower = getSiteCurrentPower({ ...site, satellites: updatedSatellites })
-          // Cap utilization at 100% - it should never exceed this
+          // Directly compute from API-provided connectors if present
+          const apiSite = (data.sites || []).find(s => s.id === site.id) || {}
+          const connectors = Array.isArray(apiSite.connectors) ? apiSite.connectors : Array.isArray(site.connectors) ? site.connectors : []
+          const updatedConnectors = connectors.map(c => ({
+            ...c,
+            status: c.status || 'Available',
+            power: Number(c.power || 0)
+          }))
+
+          const liveStats = getSiteConnectorStats({ ...site, connectors: updatedConnectors })
+          const livePower = getSiteCurrentPower({ ...site, connectors: updatedConnectors })
           const liveUtilization = site.totalPower > 0 ? Math.min(Math.round((livePower / site.totalPower) * 100), 100) : 0
-          
+
           return {
             ...site,
-            // Update with live data
+            connectors: updatedConnectors,
             activeSessions: liveStats.used,
-            utilization: liveUtilization,
-            satellites: updatedSatellites
+            utilization: liveUtilization
           }
         })
       })
@@ -232,28 +182,25 @@ export default function ChargingSites({ onSiteClick }) {
     }
   }, [])
 
-  // Helper function to get connector IDs for a site (same as in ChargeVision)
-  const getSiteConnectorIds = (siteId) => {
-    // Map site IDs to connector ID ranges - must match ChargeVision.jsx
-    const siteConnectorRanges = {
-      1: [1] // OCPP Virtual Charger
-    }
-    return siteConnectorRanges[siteId] || []
-  }
+  // Removed legacy mapping of site IDs to connector IDs; rely on API connectors
 
-  useEffect(() => {
-    loadSitesData()
-  }, [loadSitesData])
+  useEffect(() => { loadSitesData() }, [loadSitesData])
 
   // Fetch live data periodically and on mount
   useEffect(() => {
-    // Fetch live data immediately on mount
+    // Fetch immediately
     fetchLiveSiteData()
-    
-    // Set up interval to fetch live data every 2 seconds for faster updates
-    const interval = setInterval(fetchLiveSiteData, 2000)
-    
-    return () => clearInterval(interval)
+    // SSE triggers refresh
+    const live = createLiveEvents()
+    live.connect()
+    const off1 = live.on('status-update', fetchLiveSiteData)
+    const off2 = live.on('site-updated', fetchLiveSiteData)
+    const off3 = live.on('session-started', fetchLiveSiteData)
+    const off4 = live.on('session-ended', fetchLiveSiteData)
+
+    // Fallback interval; slower when SSE connected
+    const interval = setInterval(fetchLiveSiteData, live.connected() ? 15000 : 5000)
+    return () => { off1(); off2(); off3(); off4(); live.disconnect(); clearInterval(interval) }
   }, [fetchLiveSiteData])
 
   // Generate insights based on site data
@@ -331,8 +278,7 @@ export default function ChargingSites({ onSiteClick }) {
     return (
       <div className={`min-h-screen flex items-center justify-center ${isDark ? 'bg-slate-900' : 'bg-slate-50'}`}>
         <div className="text-center">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto mb-4"></div>
-          <p className={`text-lg ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>Loading Charging Sites...</p>
+          <div className="h-12 w-12 mx-auto mb-4"></div>
         </div>
       </div>
     )

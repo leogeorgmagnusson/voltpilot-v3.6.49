@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react'
+import { io } from 'socket.io-client'
 import {
   AreaChart,
   Area,
@@ -17,7 +18,9 @@ import { FiZap, FiTrendingUp, FiActivity, FiBatteryCharging, FiWifi, FiCpu, FiDo
 import { useTheme } from '../App'
 import { useUser } from '../contexts/UserContext'
 import SettingsButton from '../components/SettingsButton'
-import { getApiUrl } from '../utils/api'
+import { getApiUrl, apiCallWithBackoff } from '../utils/api'
+import { normalizeSession } from '../utils/normalize'
+import { createLiveEvents } from '../utils/liveEvents'
 
 export default function Dashboard() {
   const [dashboardData, setDashboardData] = useState(null)
@@ -62,7 +65,7 @@ export default function Dashboard() {
   // Fetch network diagnostics data
   const fetchNetworkData = async () => {
     try {
-      const response = await fetch(getApiUrl('/api/network/diagnostics'))
+      const response = await apiCallWithBackoff('/api/network/diagnostics')
       if (response.ok) {
         const data = await response.json()
         setNetworkData(data)
@@ -74,18 +77,31 @@ export default function Dashboard() {
 
   useEffect(() => {
     fetchDashboardData()
-    fetchHistoricalSessions(true) // Show loading on initial load
-    
-    // Only auto-refresh if enabled and user is active
-    if (settings.autoRefresh) {
-    const interval = setInterval(() => {
-        // Only refresh if page is visible and user is active
-        if (document.visibilityState === 'visible') {
-      fetchDashboardData()
-      fetchHistoricalSessions(false) // Don't show loading on auto-refresh
-        }
-      }, settings.refreshInterval * 1000) // Use user-configurable interval (default 30s)
-    return () => clearInterval(interval)
+    fetchHistoricalSessions(true)
+
+    // Prefer SSE when available, fallback to interval
+    const live = createLiveEvents()
+    live.connect()
+    const onAny = () => { fetchDashboardData() }
+    const off1 = live.on('session-started', onAny)
+    const off2 = live.on('session-ended', onAny)
+    const off3 = live.on('status-update', onAny)
+
+    // Interval as safety net; throttle when SSE connected
+    let interval
+    const tick = () => {
+      if (document.visibilityState === 'visible') {
+        fetchDashboardData()
+        fetchHistoricalSessions(false)
+      }
+    }
+    const baseMs = (settings.refreshInterval || 30) * 1000
+    interval = setInterval(tick, live.connected() ? Math.max(baseMs, 15000) : baseMs)
+
+    return () => {
+      off1(); off2(); off3();
+      live.disconnect()
+      if (interval) clearInterval(interval)
     }
   }, [settings.autoRefresh, settings.refreshInterval])
 
@@ -122,7 +138,7 @@ export default function Dashboard() {
 
   const fetchDashboardData = async () => {
     try {
-      const response = await fetch(getApiUrl('/api/dashboard/summary'))
+      const response = await apiCallWithBackoff('/api/dashboard/summary')
       const data = await response.json()
       
       // Always update the data to ensure live updates
@@ -198,14 +214,16 @@ export default function Dashboard() {
         setSessionsLoading(true)
       }
       // Use the regular sessions endpoint and filter for completed/stopped sessions
-      const response = await fetch(getApiUrl('/api/sessions?limit=1000'))
+      const response = await apiCallWithBackoff('/api/sessions?limit=1000')
       const data = await response.json()
-      console.log('All sessions received:', data.sessions?.length || 0, 'sessions')
+      const normalized = (data.sessions || []).map(normalizeSession).filter(Boolean)
+      console.log('All sessions received:', normalized.length, 'sessions')
       
       // Filter for completed and stopped sessions only
-      let historicalSessions = (data.sessions || []).filter(session => 
-        session.status === 'Completed' || session.status === 'Stopped'
-      )
+      let historicalSessions = normalized.filter(session => {
+        const st = (session.status || '').toString().toLowerCase()
+        return st === 'completed' || st === 'stopped'
+      })
       
       // Add realistic meter data to sessions for revenue calculation
       historicalSessions = historicalSessions.map(session => {
@@ -255,7 +273,9 @@ export default function Dashboard() {
 
   // Calculate utilization data from real historical sessions
   const calculateUtilizationFromSessions = () => {
-    const totalStalls = 18 // Total number of charging stalls (from dashboard: 18 connectors)
+    // Derive total available stalls dynamically from KPIs (format: "active/total")
+    const connectorsKpi = (dashboardData?.kpis || []).find(k => k.label === 'Connectors')?.value || '0/0'
+    const totalStalls = parseInt((connectorsKpi.split('/')?.[1] || '0').replace(/[^\d]/g, ''), 10) || 0
     const days = []
     
     console.log('Calculating utilization from', historicalSessions.length, 'historical sessions')
@@ -270,10 +290,11 @@ export default function Dashboard() {
       const month = date.toLocaleDateString('en-US', { month: 'short' })
       
       // Get sessions for this date (include both completed and stopped sessions)
-      const daySessions = historicalSessions.filter(session => 
-        new Date(session.startTime).toISOString().split('T')[0] === dateStr &&
-        (session.status === 'completed' || session.status === 'stopped')
-      )
+      const daySessions = historicalSessions.filter(session => {
+        const status = (session.status || '').toString().toLowerCase()
+        return new Date(session.startTime).toISOString().split('T')[0] === dateStr &&
+          (status === 'completed' || status === 'stopped')
+      })
       
       if (daySessions.length > 0) {
         console.log(`Found ${daySessions.length} sessions for ${dateStr}:`, daySessions)
@@ -294,7 +315,8 @@ export default function Dashboard() {
       // Calculate utilization rate using the formula
       // Utilization = ∑(charging time) / (N_simultaneous × window_length) × 100%
       const windowLength = 24 // 24 hours in a day
-      const utilizationRate = (totalChargingTime / (totalStalls * windowLength)) * 100
+      const denom = Math.max(1, totalStalls * windowLength)
+      const utilizationRate = (totalChargingTime / denom) * 100
       
       days.push({
         date: dateStr,
@@ -331,13 +353,16 @@ export default function Dashboard() {
       if (hour >= 22 || hour <= 5) baseUtilization = 0.1 // Night time
       
       const utilizationRate = Math.max(0, baseUtilization + (Math.random() - 0.5) * 0.3) * 100
-      const activeStalls = Math.floor((utilizationRate / 100) * 8)
+      // Fallback visualization only; actual hourly chart uses calculateHourlyUtilization
+      const connectorsKpi = (dashboardData?.kpis || []).find(k => k.label === 'Connectors')?.value || '0/0'
+      const totalStalls = parseInt((connectorsKpi.split('/')?.[1] || '0').replace(/[^\d]/g, ''), 10) || 0
+      const activeStalls = Math.floor((utilizationRate / 100) * Math.max(1, totalStalls))
       
       hours.push({
         hour: hour.toString().padStart(2, '0') + ':00',
         utilizationRate: Math.round(utilizationRate * 10) / 10,
         activeStalls,
-        totalStalls: 8,
+        totalStalls: Math.max(1, totalStalls),
         sessions: 0
       })
     }
@@ -355,14 +380,16 @@ export default function Dashboard() {
   
   // Calculate hourly utilization for selected date
   const calculateHourlyUtilization = (dateStr) => {
-    const totalStalls = 18
+    const connectorsKpi = (dashboardData?.kpis || []).find(k => k.label === 'Connectors')?.value || '0/0'
+    const totalStalls = parseInt((connectorsKpi.split('/')?.[1] || '0').replace(/[^\d]/g, ''), 10) || 0
     const hours = []
     
     // Get sessions for the selected date (include both completed and stopped sessions)
-    const daySessions = historicalSessions.filter(session => 
-      new Date(session.startTime).toISOString().split('T')[0] === dateStr &&
-      (session.status === 'completed' || session.status === 'stopped')
-    )
+    const daySessions = historicalSessions.filter(session => {
+      const status = (session.status || '').toString().toLowerCase()
+      return new Date(session.startTime).toISOString().split('T')[0] === dateStr &&
+        (status === 'completed' || status === 'stopped')
+    })
     
     // Always initialize all 24 hours with 0 utilization
     for (let hour = 0; hour < 24; hour++) {
@@ -400,8 +427,9 @@ export default function Dashboard() {
             const overlapHours = overlapMinutes / 60
             
             // Add to this hour's utilization
-            hours[hour].utilizationRate += (overlapHours / totalStalls) * 100
-            hours[hour].activeStalls = Math.min(totalStalls, hours[hour].activeStalls + 1)
+            const denom = Math.max(1, totalStalls)
+            hours[hour].utilizationRate += (overlapHours / denom) * 100
+            hours[hour].activeStalls = Math.min(denom, hours[hour].activeStalls + 1)
             // Track unique session ID for this hour
             hours[hour].sessionIds.add(session.id)
           }
@@ -1334,14 +1362,7 @@ export default function Dashboard() {
             {/* Chart */}
             <div className="flex-1 min-h-0">
               {sessionsLoading ? (
-                <div className="flex items-center justify-center h-full">
-                  <div className="text-center">
-                    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 mx-auto"></div>
-                    <p className={`mt-2 text-sm transition-colors ${
-                      isDark ? 'text-slate-400' : 'text-gray-500'
-                    }`}>Loading revenue data...</p>
-                  </div>
-                </div>
+                <div className="flex items-center justify-center h-full" />
               ) : (
             <ResponsiveContainer width='100%' height='100%'>
                 <LineChart data={revenueSeries} margin={{ top: 5, right: 5, left: 5, bottom: 5 }}>
@@ -1744,7 +1765,7 @@ export default function Dashboard() {
                     isDark ? 'text-slate-400' : 'text-gray-500'
                   }`}>
                     <FiWifi className="w-8 h-8 mx-auto mb-2 opacity-50" />
-                    <p>Loading network diagnostics...</p>
+                    <p></p>
                   </div>
                 </div>
               )}

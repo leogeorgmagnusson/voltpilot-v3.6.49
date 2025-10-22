@@ -125,9 +125,7 @@ export default function SessionDetailModal({ sessionId, isOpen, onClose }) {
         {/* Content */}
         <div className="p-6 overflow-y-auto max-h-[calc(90vh-120px)]">
           {loading && (
-            <div className="flex items-center justify-center h-64">
-              <div className="text-slate-500">Loading session details...</div>
-            </div>
+            <div className="flex items-center justify-center h-64"></div>
           )}
 
           {error && (

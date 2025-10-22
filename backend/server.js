@@ -11,12 +11,57 @@ import helmet from 'helmet'
 import compression from 'compression'
 import morgan from 'morgan'
 import winston from 'winston'
-// LoadBalancer now imported via CommonJS require below
-// SmartPricingEngine now imported via CommonJS require below
-// GridIntegration now imported via CommonJS require below
+import swaggerUi from 'swagger-ui-express'
+import { swaggerSpec } from './config/swagger.js'
+import idempotencyMiddleware from './middleware/idempotency.js'
+import { routeOCPPMessage } from './ocpp/handlers/OCPPHandlers.js'
 
 // Import logger utility
 import logger from './utils/logger.js'
+
+// ============================================
+// Production Middleware Imports
+// ============================================
+import config from './config/index.mjs'
+import { requestIdMiddleware } from './middleware/requestId.js'
+import { 
+  standardLimiter, 
+  authLimiter,
+  rateLimitLogger 
+} from './middleware/rateLimiter.js'
+import { 
+  errorHandler, 
+  notFoundHandler, 
+  setupGlobalErrorHandlers,
+  asyncHandler 
+} from './middleware/errorHandler.js'
+import { 
+  initAuditLogger,
+  auditMiddleware,
+  logAudit,
+  AuditAction,
+  ResourceType 
+} from './middleware/auditLog.js'
+import { 
+  initHealthChecks,
+  healthzHandler,
+  readyzHandler,
+  statusHandler,
+  pingHandler 
+} from './middleware/healthCheck.js'
+import { 
+  shutdownManager, 
+  shutdownHandlers 
+} from './utils/gracefulShutdown.js'
+import { 
+  metricsMiddleware,
+  metricsHandler,
+  initMetrics 
+} from './middleware/metrics.js'
+
+// LoadBalancer now imported via CommonJS require below
+// SmartPricingEngine now imported via CommonJS require below
+// GridIntegration now imported via CommonJS require below
 
 const app = express()
 
@@ -26,6 +71,24 @@ const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173,ht
 const allowedOrigins = new Set(
   FRONTEND_ORIGIN.split(",").map(s => s.trim()).filter(Boolean)
 );
+
+// ============================================
+// Production Middleware (Applied Early)
+// ============================================
+
+// 1. Request ID - MUST be first for tracing
+app.use(requestIdMiddleware);
+
+// 2. Metrics - Track all requests
+if (config.features.metrics) {
+  app.use(metricsMiddleware);
+}
+
+// 3. Rate Limiting - Protect before processing
+if (config.rateLimit.enabled) {
+  app.use(standardLimiter);
+  app.use(rateLimitLogger);
+}
 
 // CORS configuration - simple and direct
 app.use((req, res, next) => {
@@ -44,6 +107,39 @@ app.use((req, res, next) => {
 });
 
 const server = createServer(app)
+
+// Enhanced OCPP WebSocket Server - NO SERVER! We'll handle upgrades manually
+const ocppWss = new WebSocketServer({ 
+  noServer: true,  // Important: manual upgrade handling
+  perMessageDeflate: false
+})
+
+// Intercept upgrade requests to route them correctly
+server.on('upgrade', (request, socket, head) => {
+  const pathname = new URL(request.url, `http://${request.headers.host}`).pathname
+  
+  logger.info(`🔌 WebSocket upgrade request: ${pathname}`)
+  
+  // OCPP requests go to OCPP WebSocket
+  if (pathname.startsWith('/ocpp/')) {
+    ocppWss.handleUpgrade(request, socket, head, (ws) => {
+      ocppWss.emit('connection', ws, request)
+    })
+    return
+  }
+  
+  // Socket.IO handles its own upgrades - don't interfere
+  if (pathname.startsWith('/socket.io/')) {
+    // Let Socket.IO's server handle it
+    return
+  }
+  
+  // Reject everything else
+  logger.warn(`❌ Rejected WebSocket upgrade: ${pathname}`)
+  socket.write('HTTP/1.1 400 Bad Request\r\n\r\n')
+  socket.destroy()
+})
+
 const io = new Server(server, {
   cors: {
     origin: ["http://localhost:5173", "http://localhost:5174", "http://localhost:3000"],
@@ -54,14 +150,23 @@ const io = new Server(server, {
   allowEIO3: true
 })
 
-// Enhanced OCPP WebSocket Server based on CitrineOS architecture
-const ocppWss = new WebSocketServer({ 
-  server: server,  // Use the same HTTP server as the main app
-  perMessageDeflate: false
-})
-
 // Enhanced OCPP Connection Manager
 const ocppManager = new OCPPConnectionManager()
+
+// Lightweight in-memory response cache (short TTL)
+const responseCache = new Map()
+function getCached(key) {
+  const entry = responseCache.get(key)
+  if (!entry) return null
+  if (Date.now() > entry.expiresAt) {
+    responseCache.delete(key)
+    return null
+  }
+  return entry.value
+}
+function setCached(key, value, ttlMs = 3000) {
+  responseCache.set(key, { value, expiresAt: Date.now() + ttlMs })
+}
 
 // Database Manager
 const dbManager = new DatabaseManager({
@@ -78,6 +183,12 @@ ocppWss.on('connection', (ws, req) => {
   const url = new URL(req.url, `http://${req.headers.host}`)
   const pathParts = url.pathname.split('/')
   const chargerId = pathParts[pathParts.length - 1] || 'unknown'
+  
+  // Ignore Socket.IO connections (they should use the Socket.IO server, not OCPP WebSocket)
+  if (url.pathname.includes('/socket.io/')) {
+    ws.close(1000, 'Use Socket.IO endpoint')
+    return
+  }
   
   // Only accept connections to /ocpp/CPXXX paths
   if (!url.pathname.startsWith('/ocpp/') || chargerId === 'unknown') {
@@ -162,6 +273,8 @@ ocppWss.on('connection', (ws, req) => {
     // Create session in database
     try {
       logger.info(`🔍 Attempting to create session in database: ${transactionId}`)
+      
+      // Try to insert new session
       await dbManager.query(
         'INSERT INTO transactions (transaction_id, charger_id, connector_id, id_tag, start_time, meter_start, status) VALUES ($1, $2, $3, $4, $5, $6, $7)',
         [transactionId, chargerId, payload.connectorId, payload.idTag, new Date().toISOString(), payload.meterStart || 0, 'Active']
@@ -170,8 +283,40 @@ ocppWss.on('connection', (ws, req) => {
       
       // Update active sessions count
       ocppSystemState.activeSessions++
+      
+      // Notify all connected clients via Socket.IO
+      io.emit('session-started', {
+        chargerId,
+        transactionId,
+        connectorId: payload.connectorId,
+        timestamp: new Date().toISOString()
+      })
+      
+      // Emit updated system state
+      io.emit('system-update', {
+        connections: ocppSystemState.connections,
+        activeSessions: ocppSystemState.activeSessions
+      })
     } catch (error) {
-      logger.error(`❌ Database error for startTransaction:`, error)
+      // Handle unique constraint violation (charger already has active session)
+      if (error.code === '23505' && error.constraint === 'idx_one_active_session_per_charger') {
+        logger.warn(`⚠️  Charger ${chargerId} already has an active session. Closing old session and creating new one.`)
+        
+        // Close the existing active session for this charger
+        await dbManager.query(
+          'UPDATE transactions SET end_time = $1, status = $2, reason = $3 WHERE charger_id = $4 AND status = $5 AND end_time IS NULL',
+          [new Date().toISOString(), 'Completed', 'NewSessionStarted', chargerId, 'Active']
+        )
+        
+        // Now insert the new session
+        await dbManager.query(
+          'INSERT INTO transactions (transaction_id, charger_id, connector_id, id_tag, start_time, meter_start, status) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+          [transactionId, chargerId, payload.connectorId, payload.idTag, new Date().toISOString(), payload.meterStart || 0, 'Active']
+        )
+        logger.info(`✅ Old session closed, new session created: ${transactionId}`)
+      } else {
+        logger.error(`❌ Database error for startTransaction:`, error)
+      }
     }
     
     // Transaction data stored in database
@@ -190,6 +335,20 @@ ocppWss.on('connection', (ws, req) => {
       
       // Update active sessions count
       ocppSystemState.activeSessions = Math.max(0, ocppSystemState.activeSessions - 1)
+      
+      // Notify all connected clients via Socket.IO
+      io.emit('session-ended', {
+        chargerId,
+        transactionId: payload.transactionId,
+        reason: payload.reason || 'EVDisconnected',
+        timestamp: new Date().toISOString()
+      })
+      
+      // Emit updated system state
+      io.emit('system-update', {
+        connections: ocppSystemState.connections,
+        activeSessions: ocppSystemState.activeSessions
+      })
     } catch (error) {
       logger.error(`❌ Database error for stopTransaction:`, error)
     }
@@ -274,23 +433,9 @@ ocppWss.on('connection', (ws, req) => {
       logger.error(`❌ Database error for meterValues:`, error)
     }
   })
-})
-
-// Common OCPP connection handler
-function handleOCPPConnection(ws, chargerId) {
-  ws.on('message', async (data) => {
-    try {
-      const message = JSON.parse(data.toString())
-      logger.info(`📥 OCPP message from ${chargerId}:`, message)
-      
-      // Handle OCPP messages here
-      await handleOCPPMessage(chargerId, message, ws)
-    } catch (error) {
-      logger.error(`❌ Error parsing OCPP message from ${chargerId}:`, error)
-    }
-  })
   
-  ws.on('close', () => {
+  // WebSocket close handler
+  ws.on('close', async () => {
     logger.info(`🔌 OCPP WebSocket disconnected: ${chargerId}`)
     ocppManager.removeConnection(chargerId)
     
@@ -298,23 +443,50 @@ function handleOCPPConnection(ws, chargerId) {
     ocppSystemState.connections = ocppManager.connections.size
     
     // Clean up active sessions for this charger when connection is lost
-    dbManager.query(
-      'UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE charger_id = $3 AND status = $4 AND end_time IS NULL',
-      ['Completed', 'ConnectionLost', chargerId, 'Active']
-    ).then(result => {
+    try {
+      const result = await dbManager.query(
+        'UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE charger_id = $3 AND status = $4 AND end_time IS NULL',
+        ['Completed', 'ConnectionLost', chargerId, 'Active']
+      )
+      
       if (result.rowCount > 0) {
         logger.info(`🧹 Cleaned up ${result.rowCount} active sessions for disconnected charger ${chargerId}`)
         ocppSystemState.activeSessions = Math.max(0, ocppSystemState.activeSessions - result.rowCount)
+        
+        // Notify all connected clients via Socket.IO
+        io.emit('session-ended', {
+          chargerId,
+          reason: 'ConnectionLost',
+          sessionsEnded: result.rowCount,
+          timestamp: new Date().toISOString()
+        })
+        
+        // Emit updated system state
+        io.emit('system-update', {
+          connections: ocppSystemState.connections,
+          activeSessions: ocppSystemState.activeSessions
+        })
       }
-    }).catch(error => {
+    } catch (error) {
       logger.error(`❌ Error cleaning up sessions for ${chargerId}:`, error)
-    })
+    }
   })
   
   ws.on('error', (error) => {
-    logger.error(`❌ OCPP WebSocket error for ${chargerId}:`, error)
+    logger.error(`❌ OCPP WebSocket error for ${chargerId}:`, error.message)
+    // Don't try to close on error - connection is already broken
+    // Just clean up the connection from our side
+    if (ocppSystemState.connections.has(chargerId)) {
+      ocppSystemState.connections.delete(chargerId)
+      logger.info(`🔌 OCPP connection removed: ${chargerId}`)
+    }
   })
-}
+})
+
+// Handle WebSocket server errors to prevent crashes
+ocppWss.on('error', (error) => {
+  logger.error(`❌ OCPP WebSocket Server error:`, error.message)
+})
 
 // OCPP Message Handler
 async function handleOCPPMessage(chargerId, message, ws) {
@@ -1057,9 +1229,129 @@ function analyzePredictiveMaintenance() {
   }
 }
 
+// ============================================
+// Health Check & Metrics Endpoints
+// ============================================
+
+/**
+ * @openapi
+ * /healthz:
+ *   get:
+ *     tags: [Health]
+ *     summary: Liveness probe
+ *     description: Check if the application is running (for Kubernetes liveness probe)
+ *     responses:
+ *       200:
+ *         description: Application is running
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/HealthCheck'
+ *       503:
+ *         description: Application is shutting down
+ */
+app.get('/healthz', healthzHandler);
+
+/**
+ * @openapi
+ * /readyz:
+ *   get:
+ *     tags: [Health]
+ *     summary: Readiness probe
+ *     description: Check if the application is ready to serve traffic (for Kubernetes readiness probe)
+ *     responses:
+ *       200:
+ *         description: Application is ready
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ReadinessCheck'
+ *       503:
+ *         description: Application is not ready
+ */
+app.get('/readyz', readyzHandler);
+
+/**
+ * @openapi
+ * /status:
+ *   get:
+ *     tags: [Health]
+ *     summary: Detailed system status
+ *     description: Get detailed system status including database, memory, and uptime
+ *     responses:
+ *       200:
+ *         description: System status
+ */
+app.get('/status', statusHandler);
+
+/**
+ * @openapi
+ * /ping:
+ *   get:
+ *     tags: [Health]
+ *     summary: Simple ping
+ *     description: Simple ping endpoint for basic connectivity check
+ *     responses:
+ *       200:
+ *         description: Pong
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 message:
+ *                   type: string
+ *                   example: pong
+ */
+app.get('/ping', pingHandler);
+
+// Prometheus metrics endpoint
+app.get('/metrics', metricsHandler);
+
+// ============================================
+// API Documentation (OpenAPI/Swagger)
+// ============================================
+
+// Serve Swagger UI
+app.use('/docs', swaggerUi.serve);
+app.get('/docs', swaggerUi.setup(swaggerSpec, {
+  customCss: '.swagger-ui .topbar { display: none }',
+  customSiteTitle: 'VoltPilot CSMS API Docs',
+  customfavIcon: '/favicon.ico'
+}));
+
+// Serve OpenAPI spec as JSON
+app.get('/openapi.json', (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.send(swaggerSpec);
+});
+
 // Enhanced alert management
 // API endpoints for smart alerting system
-app.post('/api/alerts/:id/acknowledge', (req, res) => {
+
+/**
+ * @openapi
+ * /api/alerts/{id}/acknowledge:
+ *   post:
+ *     tags: [Alerts]
+ *     summary: Acknowledge an alert
+ *     description: Mark an alert as acknowledged (idempotent operation)
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: header
+ *         name: Idempotency-Key
+ *         schema:
+ *           type: string
+ *         description: UUID to ensure idempotent operation
+ *     responses:
+ *       200:
+ *         description: Alert acknowledged
+ */
+app.post('/api/alerts/:id/acknowledge', idempotencyMiddleware, (req, res) => {
   try {
     const { id } = req.params
     const alertId = parseInt(id)
@@ -1075,7 +1367,29 @@ app.post('/api/alerts/:id/acknowledge', (req, res) => {
   }
 })
 
-app.post('/api/alerts/:id/resolve', (req, res) => {
+/**
+ * @openapi
+ * /api/alerts/{id}/resolve:
+ *   post:
+ *     tags: [Alerts]
+ *     summary: Resolve an alert
+ *     description: Mark an alert as resolved (idempotent operation)
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: header
+ *         name: Idempotency-Key
+ *         schema:
+ *           type: string
+ *         description: UUID to ensure idempotent operation
+ *     responses:
+ *       200:
+ *         description: Alert resolved
+ */
+app.post('/api/alerts/:id/resolve', idempotencyMiddleware, (req, res) => {
   try {
     const { id } = req.params
     const alertId = parseInt(id)
@@ -1488,35 +1802,35 @@ async function initializeProductionData() {
       ocppSystemState.activeSessions = 0
     }
     
-    // Start periodic cleanup of orphaned sessions
-    setInterval(async () => {
-      try {
-        // Clean up sessions for chargers that are no longer connected
-        const connectedChargers = Array.from(ocppManager.connections.keys())
-        if (connectedChargers.length > 0) {
-          // Use a simpler approach with IN clause for connected chargers
-          const connectedChargersList = connectedChargers.map(id => `'${id}'`).join(',')
-          const result = await dbManager.query(
-            `UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE charger_id NOT IN (${connectedChargersList}) AND status = $3 AND end_time IS NULL`,
-            ['Completed', 'ConnectionLost', 'Active']
-          )
-          if (result.rowCount > 0) {
-            logger.info(`🧹 Periodic cleanup: removed ${result.rowCount} orphaned sessions`)
-          }
-        } else {
-          // If no connections, clean up all active sessions
-          const result = await dbManager.query(
-            'UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE status = $3 AND end_time IS NULL',
-            ['Completed', 'ConnectionLost', 'Active']
-          )
-          if (result.rowCount > 0) {
-            logger.info(`🧹 Periodic cleanup: removed ${result.rowCount} orphaned sessions (no connections)`)
-          }
-        }
-      } catch (error) {
-        logger.error('Error in periodic cleanup:', error)
-      }
-    }, 5000) // Check every 5 seconds for faster response
+    // Start periodic cleanup of orphaned sessions - TEMPORARILY DISABLED FOR DEMO
+    // setInterval(async () => {
+    //   try {
+    //     // Clean up sessions for chargers that are no longer connected
+    //     const connectedChargers = Array.from(ocppManager.connections.keys())
+    //     if (connectedChargers.length > 0) {
+    //       // Use a simpler approach with IN clause for connected chargers
+    //       const connectedChargersList = connectedChargers.map(id => `'${id}'`).join(',')
+    //       const result = await dbManager.query(
+    //         `UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE charger_id NOT IN (${connectedChargersList}) AND status = $3 AND end_time IS NULL`,
+    //         ['Completed', 'ConnectionLost', 'Active']
+    //       )
+    //       if (result.rowCount > 0) {
+    //         logger.info(`🧹 Periodic cleanup: removed ${result.rowCount} orphaned sessions`)
+    //       }
+    //     } else {
+    //       // If no connections, clean up all active sessions
+    //       const result = await dbManager.query(
+    //         'UPDATE transactions SET end_time = NOW(), status = $1, reason = $2 WHERE status = $3 AND end_time IS NULL',
+    //         ['Completed', 'ConnectionLost', 'Active']
+    //       )
+    //       if (result.rowCount > 0) {
+    //         logger.info(`🧹 Periodic cleanup: removed ${result.rowCount} orphaned sessions (no connections)`)
+    //       }
+    //     }
+    //   } catch (error) {
+    //     logger.error('Error in periodic cleanup:', error)
+    //   }
+    // }, 5000) // Check every 5 seconds for faster response
     
     logger.info('OCPP system state initialized with periodic cleanup')
   } catch (error) {
@@ -1572,7 +1886,40 @@ app.post('/api/ocpp/clearChargingProfile', (req, res) => {
   })
 })
 
-app.post('/api/ocpp/remoteStartTransaction', async (req, res) => {
+/**
+ * @openapi
+ * /api/ocpp/remoteStartTransaction:
+ *   post:
+ *     tags: [OCPP]
+ *     summary: Start a remote transaction
+ *     description: Remotely start a charging transaction (idempotent operation)
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               chargerId:
+ *                 type: string
+ *                 example: SIM-001
+ *               idTag:
+ *                 type: string
+ *                 example: TEST-TAG
+ *               connectorId:
+ *                 type: integer
+ *                 example: 1
+ *     parameters:
+ *       - in: header
+ *         name: Idempotency-Key
+ *         schema:
+ *           type: string
+ *         description: UUID to ensure idempotent operation
+ *     responses:
+ *       200:
+ *         description: Transaction started
+ */
+app.post('/api/ocpp/remoteStartTransaction', idempotencyMiddleware, async (req, res) => {
   try {
     const { chargerId, connectorId, idTag } = req.body
     
@@ -1636,6 +1983,8 @@ app.post('/api/ocpp/remoteStopTransaction', async (req, res) => {
       // Use real OCPP command
       try {
         const response = await ocppManager.remoteStopTransaction(chargerId, transactionId)
+        console.log(`🔍 DEBUG RemoteStopTransaction response:`, JSON.stringify(response))
+        console.log(`🔍 DEBUG response type:`, typeof response, Array.isArray(response))
         logger.info(`✅ OCPP RemoteStopTransaction response:`, response)
         
         res.json({
@@ -1644,11 +1993,12 @@ app.post('/api/ocpp/remoteStopTransaction', async (req, res) => {
           data: {
             chargerId,
             transactionId,
-            status: response.status,
+            status: response?.status || 'Unknown',
             ocppResponse: response
           }
         })
       } catch (ocppError) {
+        console.log(`🔍 DEBUG RemoteStopTransaction error:`, ocppError)
         logger.error(`❌ OCPP RemoteStopTransaction failed for ${chargerId}:`, ocppError.message)
         res.status(500).json({ 
           success: false, 
@@ -1754,11 +2104,48 @@ app.post('/api/ocpp/unlockConnector', (req, res) => {
 // VDV463 API endpoints - removed duplicate endpoint
 
 // Enhanced API Routes
+
+/**
+ * @openapi
+ * /api/dashboard/summary:
+ *   get:
+ *     tags: [Dashboard]
+ *     summary: Get dashboard summary
+ *     description: Get real-time dashboard statistics including active sessions, power usage, and connector status
+ *     responses:
+ *       200:
+ *         description: Dashboard summary data
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/DashboardSummary'
+ *       500:
+ *         description: Internal server error
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ */
 app.get('/api/dashboard/summary', async (req, res) => {
   try {
-    // Get OCPP charger data from database (simulators run in Docker)
-    const chargers = await dbManager.query('SELECT * FROM chargers ORDER BY id')
-    const totalChargers = chargers.rows.length
+    const cacheKey = 'dashboard_summary'
+    const cached = getCached(cacheKey)
+    if (cached) return res.json(cached)
+    // Build authoritative connector set: live OCPP connections ∪ active sessions ∪ recent heartbeats
+    const connectedIds = Array.from(ocppManager.connections.keys())
+    const activeIdsResult = await dbManager.query(
+      "SELECT DISTINCT charger_id FROM transactions WHERE status = 'Active' AND end_time IS NULL"
+    )
+    const activeIds = activeIdsResult.rows.map(r => r.charger_id)
+    const recentIdsResult = await dbManager.query(
+      "SELECT id FROM chargers WHERE last_heartbeat >= NOW() - INTERVAL '30 minutes'"
+    )
+    const recentIds = recentIdsResult.rows.map(r => r.id)
+
+    const connectorIds = Array.from(new Set([
+      connectedIds, ...activeIds, ...recentIds
+    ].flat()))
+    const totalChargers = connectorIds.length
     
     // Get active sessions to determine real connector status
     const activeSessions = await dbManager.query(
@@ -1820,14 +2207,14 @@ app.get('/api/dashboard/summary', async (req, res) => {
     ]
     
     // Create connector status from chargers and active sessions
-    const connectorStatus = chargers.rows.map(charger => {
+    const connectorStatus = connectorIds.map(connectorId => {
       // Check if this charger has an active session
-      const hasActiveSession = activeSessions.rows.some(session => session.charger_id === charger.id)
+      const hasActiveSession = activeSessions.rows.some(session => session.charger_id === connectorId)
       
       // Use active session status as the source of truth
       return {
         status: hasActiveSession ? 'charging' : 'available',
-        connectorId: charger.id
+        connectorId
       }
     })
     
@@ -1840,9 +2227,10 @@ app.get('/api/dashboard/summary', async (req, res) => {
       FROM transactions 
       WHERE start_time >= NOW() - INTERVAL '24 hours' 
         AND power > 0
+        AND charger_id = ANY($1::text[])
       GROUP BY DATE_TRUNC('hour', start_time)
       ORDER BY hour
-    `)
+    `, [connectorIds.length ? connectorIds : ['__none__']])
     
     const power = powerTimeline.rows.map(row => ({
       time: new Date(row.hour).toISOString(),
@@ -1850,12 +2238,14 @@ app.get('/api/dashboard/summary', async (req, res) => {
       peak: parseFloat(row.peak_power || 0)
     }))
     
-    res.json({
+    const payload = {
       kpis,
       power,
       utilization: [],
       connectorStatus: connectorStatus
-    })
+    }
+    setCached(cacheKey, payload, 4000)
+    res.json(payload)
   } catch (error) {
     logger.error('Error in dashboard summary:', error.message)
     res.status(500).json({ error: 'Internal server error', message: error.message })
@@ -2255,6 +2645,60 @@ app.post('/api/simulator/ocpp-version', (req, res) => {
   }
 })
 
+/**
+ * @openapi
+ * /api/sessions:
+ *   get:
+ *     tags: [Sessions]
+ *     summary: List charging sessions
+ *     description: Get a list of charging sessions with optional filtering and pagination
+ *     parameters:
+ *       - in: query
+ *         name: page
+ *         schema:
+ *           type: integer
+ *           default: 1
+ *         description: Page number
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *           default: 50
+ *         description: Number of items per page
+ *       - in: query
+ *         name: status
+ *         schema:
+ *           type: string
+ *           enum: [Active, Completed, Failed]
+ *         description: Filter by session status
+ *     responses:
+ *       200:
+ *         description: List of charging sessions
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 sessions:
+ *                   type: array
+ *                   items:
+ *                     $ref: '#/components/schemas/Session'
+ *                 total:
+ *                   type: integer
+ *                   example: 100
+ *                 page:
+ *                   type: integer
+ *                   example: 1
+ *                 limit:
+ *                   type: integer
+ *                   example: 50
+ *       500:
+ *         description: Internal server error
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ */
 app.get('/api/sessions', async (req, res) => {
   try {
     const { status, limit = 50, offset = 0, date } = req.query
@@ -2334,43 +2778,154 @@ app.get('/api/sessions', async (req, res) => {
   }
 })
 
-app.get('/api/sessions/:id', (req, res) => {
+app.get('/api/sessions/:id', async (req, res) => {
   try {
     const { id } = req.params
     
-    // Search in both current and historical sessions
-    const allSessions = [...simulatorState.currentSessions, ...simulatorState.historicalSessions]
-    const session = allSessions.find(s => s.id === id)
-    
-    if (!session) {
+    // 1) Try to load from database (primary source of truth in this app)
+    // Accept either the DB row id (UUID) or the OCPP transaction_id
+    const dbResult = await dbManager.query(
+      `SELECT * FROM transactions 
+       WHERE id::text = $1 OR transaction_id::text = $1 
+       LIMIT 1`,
+      [String(id)]
+    )
+
+    if (dbResult.rows.length === 0) {
       return res.status(404).json({ error: 'Session not found' })
     }
     
-    // Combine power and SoC timeline data for the graph
-    const timelineData = []
-    const maxTime = Math.max(
-      session.powerTimeline.length > 0 ? Math.max(...session.powerTimeline.map(p => p.time)) : 0,
-      session.socTimeline.length > 0 ? Math.max(...session.socTimeline.map(s => s.time)) : 0
-    )
-    
-    // Create combined timeline data
-    for (let i = 0; i <= maxTime; i++) {
-      const powerEntry = session.powerTimeline.find(p => p.time === i)
-      const socEntry = session.socTimeline.find(s => s.time === i)
-      
-      timelineData.push({
-        time: i,
-        power: powerEntry ? powerEntry.power : (i === 0 ? 0 : timelineData[i-1]?.power || 0),
-        soc: socEntry ? socEntry.soc : (i === 0 ? session.initialSOC : timelineData[i-1]?.soc || session.initialSOC)
-      })
+    const row = dbResult.rows[0]
+
+    // Basic session object for the modal
+    const session = {
+      id: row.id,
+      transactionId: row.transaction_id,
+      chargerId: row.charger_id,
+      connectorId: row.connector_id,
+      idTag: row.id_tag,
+      startTime: row.start_time,
+      endTime: row.end_time,
+      status: row.status || 'unknown',
+      reason: row.reason,
+      meterStart: Number(row.meter_start || 0),
+      meterStop: Number(row.meter_stop || 0),
+      currentMeterValue: Number(row.current_meter_value || 0),
+      power: Number(row.power || 0),
+      // Optional fields shown in the modal (safe fallbacks)
+      vehicle: row.id_tag || 'N/A',
+      initialSOC: row.initial_soc ?? null,
+      currentSOC: row.current_soc ?? null,
+      maxPower: row.max_power ?? Number(row.power || 0),
+      // Prefer current_meter_value (Wh → kWh if large), otherwise meter_stop - meter_start
+      totalEnergy: (() => {
+        const cmv = Number(row.current_meter_value || 0)
+        if (cmv > 0) {
+          return cmv > 1000 ? Number((cmv / 1000).toFixed(3)) : Number(cmv.toFixed(3))
+        }
+        const diff = Number(row.meter_stop || 0) - Number(row.meter_start || 0)
+        return Number.isFinite(diff) ? Number(diff.toFixed(3)) : 0
+      })()
     }
+
+    // 2) Optional timeline from meter_values if available (best-effort)
+    let timelineData = []
+    try {
+      const mv = await dbManager.query(
+        `SELECT timestamp, measurand, value, unit
+         FROM meter_values
+         WHERE transaction_id = $1
+         ORDER BY timestamp ASC
+         LIMIT 2000`,
+        [row.id]
+      )
+      if (mv.rows.length > 1) {
+        // Prefer Energy.* readings; convert to kWh if unit suggests Wh
+        const energyRows = mv.rows.filter(r => (r.measurand || '')
+          .toLowerCase().includes('energy'))
+        const pts = (energyRows.length > 0 ? energyRows : mv.rows)
+          .map(r => {
+            const t = new Date(r.timestamp).getTime()
+            let e = Number(r.value)
+            const unit = (r.unit || '').toLowerCase()
+            if (unit === 'wh') e = e / 1000
+            return { t, e }
+          })
+          .filter(p => Number.isFinite(p.e))
+        if (pts.length > 1) {
+          const t0 = pts[0].t
+          for (let i = 1; i < pts.length; i++) {
+            const dtH = Math.max(1e-6, (pts[i].t - pts[i-1].t) / 3600000)
+            const dE = Math.max(0, pts[i].e - pts[i-1].e)
+            const kw = dE / dtH
+      timelineData.push({
+              time: Math.round((pts[i].t - t0) / 30000), // 0.5 min ticks
+              power: Number.isFinite(kw) ? Number(kw.toFixed(2)) : 0,
+              soc: session.currentSOC ?? null
+            })
+          }
+        }
+    }
+    } catch {}
+
+    // 3) Fallback timeline purely from DB totals (no hardcoding, computed from duration and energy)
+    if (timelineData.length === 0) {
+      const startMs = new Date(session.startTime).getTime()
+      const endMs = (session.endTime ? new Date(session.endTime).getTime() : Date.now())
+      const durationMs = Math.max(0, endMs - startMs)
+      const durationH = durationMs / 3600000
+      const totalKwh = Number.isFinite(session.totalEnergy) ? session.totalEnergy : 0
+      if (durationH > 0 && totalKwh > 0) {
+        const avgKw = Number((totalKwh / durationH).toFixed(2))
+        const tIndex = Math.max(1, Math.round(durationMs / 30000))
+        timelineData.push({ time: 0, power: avgKw, soc: session.initialSOC ?? null })
+        timelineData.push({ time: tIndex, power: avgKw, soc: session.currentSOC ?? null })
+      }
+    }
+
+    // 4) Build activity timeline from OCPP messages, if present
+    let sessionEvents = []
+    try {
+      const fromTs = new Date(session.startTime)
+      const toTs = new Date(session.endTime || Date.now())
+      const events = await dbManager.query(
+        `SELECT action, payload, created_at
+         FROM ocpp_messages
+         WHERE charger_id = $1 AND created_at BETWEEN $2 AND $3
+         ORDER BY created_at ASC
+         LIMIT 500`,
+        [session.chargerId, fromTs.toISOString(), toTs.toISOString()]
+      )
+      const mapEvent = (act, payload, ts) => {
+        const t = new Date(ts).toISOString()
+        const p = typeof payload === 'string' ? safeJsonParse(payload) : payload
+        switch ((act || '').toLowerCase()) {
+          case 'authorizereq':
+          case 'authorize':
+            return { event: 'Authorized', details: p?.idTag ? `idTag: ${p.idTag}` : '', timestamp: t, type: 'success' }
+          case 'starttransaction':
+            return { event: 'Charging Started', details: p?.connectorId ? `connector ${p.connectorId}` : '', timestamp: t, type: 'success' }
+          case 'metervalues':
+            return { event: 'Meter values', details: '', timestamp: t, type: 'info' }
+          case 'statusnotification':
+            return { event: 'Status', details: p?.status ? String(p.status) : '', timestamp: t, type: 'info' }
+          case 'stoptransaction':
+            return { event: 'Charging Stopped', details: p?.reason ? `reason: ${p.reason}` : '', timestamp: t, type: 'success' }
+          default:
+            return null
+        }
+      }
+      sessionEvents = events.rows
+        .map(r => mapEvent(r.action, r.payload, r.created_at))
+        .filter(Boolean)
+    } catch {}
     
     res.json({
       session: {
         ...session,
         timelineData,
-        sessionEvents: session.sessionEvents || [],
-        faultCodes: session.faultCodes || []
+        sessionEvents,
+        faultCodes: []
       }
     })
   } catch (error) {
@@ -2553,14 +3108,19 @@ const sanitizeStateForSocket = (state) => {
   }
 }
 
+// In-memory site overrides (lightweight config without DB migration)
+// Used to store siteType and depotConfig until persisted schemas are added
+const siteOverrides = new Map()
+
 // Enhanced Socket.IO connection handling
 io.on('connection', (socket) => {
   logger.info(`🔌 Client connected: ${socket.id}`)
   
-  // Send initial state (sanitized to avoid circular references)
-  socket.emit('simulator-update', {
-    state: sanitizeStateForSocket(simulatorState),
-    timestamp: now()
+  // Send initial OCPP system state
+  socket.emit('system-update', {
+    connections: ocppSystemState.connections.size,
+    activeSessions: ocppSystemState.activeSessions,
+    timestamp: new Date().toISOString()
   })
   
   socket.on('disconnect', () => {
@@ -2568,20 +3128,78 @@ io.on('connection', (socket) => {
   })
   
   socket.on('request-status', () => {
-    socket.emit('simulator-update', {
-      state: sanitizeStateForSocket(simulatorState),
-      timestamp: now()
+    socket.emit('system-update', {
+      connections: ocppSystemState.connections.size,
+      activeSessions: ocppSystemState.activeSessions,
+      timestamp: new Date().toISOString()
     })
   })
 })
 
 // Sites API endpoints
+
+/**
+ * @openapi
+ * /api/sites:
+ *   get:
+ *     tags: [Sites]
+ *     summary: List charging sites
+ *     description: Get a list of all charging sites with their connectors and status
+ *     parameters:
+ *       - in: query
+ *         name: status
+ *         schema:
+ *           type: string
+ *           enum: [active, inactive]
+ *         description: Filter by site status
+ *       - in: query
+ *         name: operator
+ *         schema:
+ *           type: string
+ *         description: Filter by operator name
+ *     responses:
+ *       200:
+ *         description: List of charging sites
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 sites:
+ *                   type: array
+ *                   items:
+ *                     $ref: '#/components/schemas/Site'
+ *                 total:
+ *                   type: integer
+ *                   example: 1
+ *       500:
+ *         description: Internal server error
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ */
 app.get('/api/sites', async (req, res) => {
   try {
+    const cacheKey = `sites_list_${JSON.stringify(req.query)}`
+    const cached = getCached(cacheKey)
+    if (cached) return res.json(cached)
     const { status, operator, limit = 50, offset = 0 } = req.query
 
-    // Get OCPP chargers from database
-    const chargers = await dbManager.query('SELECT * FROM chargers ORDER BY id')
+    // Build authoritative connector set: live OCPP connections ∪ active sessions ∪ recent heartbeats
+    const connectedIds = Array.from(ocppManager.connections.keys())
+    const activeIdsResult = await dbManager.query(
+      "SELECT DISTINCT charger_id FROM transactions WHERE status = 'Active' AND end_time IS NULL"
+    )
+    const activeIds = activeIdsResult.rows.map(r => r.charger_id)
+    const recentIdsResult = await dbManager.query(
+      "SELECT id FROM chargers WHERE last_heartbeat >= NOW() - INTERVAL '30 minutes'"
+    )
+    const recentIds = recentIdsResult.rows.map(r => r.id)
+
+    const connectorIds = Array.from(new Set([...
+      connectedIds, ...activeIds, ...recentIds
+    ]))
     
     // Get active sessions to determine real connector status and power
     const activeSessions = await dbManager.query(
@@ -2592,12 +3210,26 @@ app.get('/api/sites', async (req, res) => {
     // Map chargers to sites
     const siteMap = new Map()
     
-    // Create a site for OCPP chargers
+    // Build OCPP site metadata using DB if available
+    const OCPP_SITE_NAME = 'OCPP Charging Site'
+    let siteMeta = await dbManager.query(
+      "SELECT name, address, location, latitude, longitude, site_type, depot_config FROM sites WHERE name = $1 LIMIT 1",
+      [OCPP_SITE_NAME]
+    )
+    if (siteMeta.rows.length === 0) {
+      siteMeta = await dbManager.query(
+        "SELECT name, address, location, latitude, longitude, site_type, depot_config FROM sites ORDER BY updated_at DESC LIMIT 1"
+      )
+    }
+    const meta = siteMeta.rows[0] || {}
     const ocppSite = {
       id: 'ocpp-site',
-      name: 'OCPP Charging Site',
-      address: 'Live OCPP Charging Infrastructure',
-          coordinates: [56.2431, 12.8628],
+      name: meta.name || OCPP_SITE_NAME,
+      address: meta.address || 'Live OCPP Charging Infrastructure',
+      coordinates: [
+        meta.latitude ? parseFloat(meta.latitude) : 56.2431,
+        meta.longitude ? parseFloat(meta.longitude) : 12.8628
+      ],
           connectors: [],
           maxPower: 0,
           status: 'active',
@@ -2606,11 +3238,18 @@ app.get('/api/sites', async (req, res) => {
           operator: 'WATTR',
           usedConnectors: 0,
           currentPower: 0,
-      features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Real-time Monitoring']
+      features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Real-time Monitoring'],
+      // Depot Mode foundations (Phase 1)
+      siteType: (meta.site_type || 'depot'),
+      depotConfig: (meta.depot_config || { contractedKw: null })
       }
 
-    // Add each charger as a connector
-    chargers.rows.forEach(charger => {
+    // Add each connector by authoritative ID list, with metadata from DB
+    const chargerRows = connectorIds.length > 0
+      ? await dbManager.query('SELECT * FROM chargers WHERE id = ANY($1::text[]) ORDER BY id', [connectorIds])
+      : { rows: [] }
+
+    chargerRows.rows.forEach(charger => {
       // Check if this charger has an active session and get its power
       const activeSession = activeSessions.rows.find(session => session.charger_id === charger.id)
       const hasActiveSession = !!activeSession
@@ -2631,7 +3270,9 @@ app.get('/api/sites', async (req, res) => {
       ocppSite.maxPower += 150
     })
     
-    siteMap.set('ocpp-site', ocppSite)
+    // Apply in-memory overrides if present
+    const overrides = siteOverrides.get('ocpp-site') || {}
+    siteMap.set('ocpp-site', { ...ocppSite, ...overrides, depotConfig: { ...(ocppSite.depotConfig || {}), ...(overrides.depotConfig || {}) } })
 
     // Calculate site metrics
     siteMap.forEach(site => {
@@ -2673,12 +3314,14 @@ app.get('/api/sites', async (req, res) => {
     // Apply pagination
     const paginatedSites = sites.slice(parseInt(offset), parseInt(offset) + parseInt(limit))
 
-    res.json({
-      sites: paginatedSites,
-      total: sites.length,
-      limit: parseInt(limit),
-      offset: parseInt(offset)
-    })
+      const payload = {
+        sites: paginatedSites,
+        total: sites.length,
+        limit: parseInt(limit),
+        offset: parseInt(offset)
+      }
+    setCached(cacheKey, payload, 5000)
+    res.json(payload)
   } catch (error) {
     logger.error('Error getting sites:', error.message)
     res.status(500).json({ error: 'Internal server error', message: error.message })
@@ -3332,8 +3975,22 @@ app.get('/api/sites/:id', async (req, res) => {
     
     // For the OCPP site, return the same data as the main sites endpoint
     if (id === 'ocpp-site') {
-      // Get OCPP chargers from database
-      const chargers = await dbManager.query('SELECT * FROM chargers ORDER BY id')
+      const cacheKey = `site_detail_${id}`
+      const cached = getCached(cacheKey)
+      if (cached) return res.json(cached)
+      // Use actively connected chargers from OCPP connection manager (authoritative)
+      const connectedIds = Array.from(ocppManager.connections.keys())
+      const activeIdsResult = await dbManager.query(
+        "SELECT DISTINCT charger_id FROM transactions WHERE status = 'Active' AND end_time IS NULL"
+      )
+      const activeIds = activeIdsResult.rows.map(r => r.charger_id)
+      const recentIdsResult = await dbManager.query(
+        "SELECT id FROM chargers WHERE last_heartbeat >= NOW() - INTERVAL '30 minutes'"
+      )
+      const recentIds = recentIdsResult.rows.map(r => r.id)
+      const connectorIds = Array.from(new Set([
+        connectedIds, ...activeIds, ...recentIds
+      ].flat()))
       
       // Get active sessions to determine real connector status and power
       const activeSessions = await dbManager.query(
@@ -3341,12 +3998,59 @@ app.get('/api/sites/:id', async (req, res) => {
         ['Active']
       )
       
+      // Fetch charger metadata for the authoritative connector set
+      const chargerRows = connectorIds.length > 0
+        ? await dbManager.query('SELECT * FROM chargers WHERE id = ANY($1::text[]) ORDER BY id', [connectorIds])
+        : { rows: [] }
+      
+      // Get site metadata from database or use defaults
+      // Use a consistent identifier for the OCPP site
+      const OCPP_SITE_NAME = 'OCPP Charging Site'
+      // Prefer the canonical OCPP site row; if not present, fall back to the most recently updated site row
+      let siteMetadata = await dbManager.query(
+        "SELECT name, address, location, latitude, longitude, site_type, depot_config FROM sites WHERE name = $1 LIMIT 1",
+        [OCPP_SITE_NAME]
+      )
+      if (siteMetadata.rows.length === 0) {
+        siteMetadata = await dbManager.query(
+          "SELECT name, address, location, latitude, longitude, site_type, depot_config FROM sites ORDER BY updated_at DESC LIMIT 1"
+        )
+      }
+      
+      let siteName = OCPP_SITE_NAME
+      let siteAddress = 'Live OCPP Charging Infrastructure'
+      let siteLatitude = 56.2431
+      let siteLongitude = 12.8628
+      let siteCity = ''
+      let siteCountry = ''
+      
+      if (siteMetadata.rows.length > 0) {
+        siteName = siteMetadata.rows[0].name || siteName
+        siteAddress = siteMetadata.rows[0].address || siteAddress
+        siteLatitude = parseFloat(siteMetadata.rows[0].latitude) || siteLatitude
+        siteLongitude = parseFloat(siteMetadata.rows[0].longitude) || siteLongitude
+        
+        // Extract city and country from location field if it exists
+        if (siteMetadata.rows[0].location) {
+          const locationParts = siteMetadata.rows[0].location.split(',').map(s => s.trim())
+          if (locationParts.length >= 2) {
+            siteCity = locationParts[0]
+            siteCountry = locationParts[1]
+          }
+        }
+      }
+      
       // Create OCPP site
+      const metaRow = siteMetadata.rows[0] || {}
       const ocppSite = {
         id: 'ocpp-site',
-        name: 'OCPP Charging Site',
-        address: 'Live OCPP Charging Infrastructure',
-        coordinates: [56.2431, 12.8628],
+        name: siteName,
+        address: siteAddress,
+        city: siteCity,
+        country: siteCountry,
+        latitude: siteLatitude,
+        longitude: siteLongitude,
+        coordinates: [siteLatitude, siteLongitude],
         connectors: [],
         maxPower: 0,
         status: 'active',
@@ -3355,11 +4059,13 @@ app.get('/api/sites/:id', async (req, res) => {
         operator: 'WATTR',
         usedConnectors: 0,
         currentPower: 0,
-        features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Real-time Monitoring']
+        features: ['OCPP 2.0.1', 'Fast Charging', 'Remote Management', 'Real-time Monitoring'],
+        siteType: metaRow.site_type || 'depot',
+        depotConfig: metaRow.depot_config || { contractedKw: null }
       }
       
       // Add each charger as a connector
-      chargers.rows.forEach(charger => {
+      chargerRows.rows.forEach(charger => {
         // Check if this charger has an active session and get its power
         const activeSession = activeSessions.rows.find(session => session.charger_id === charger.id)
         const currentPower = activeSession ? parseFloat(activeSession.power) || 0 : 0
@@ -3383,9 +4089,12 @@ app.get('/api/sites/:id', async (req, res) => {
       const chargingConnectors = ocppSite.connectors.filter(c => c.status === 'Charging')
       ocppSite.usedConnectors = chargingConnectors.length
       ocppSite.currentPower = chargingConnectors.reduce((sum, c) => sum + parseFloat(c.power || 0), 0).toFixed(2)
-      ocppSite.utilization = Math.round((ocppSite.usedConnectors / ocppSite.connectors.length) * 100)
+      ocppSite.utilization = ocppSite.connectors.length > 0
+        ? Math.round((ocppSite.usedConnectors / ocppSite.connectors.length) * 100)
+        : 0
       
-      res.json({ site: ocppSite })
+      setCached(cacheKey, ocppSite, 4000)
+      res.json(ocppSite)
     } else {
       // For other sites, return 404 (demo sites are not supported in detail view)
       res.status(404).json({ error: 'Site not found' })
@@ -3625,19 +4334,60 @@ app.post('/api/sites', (req, res) => {
 })
 
 // Update site
-app.put('/api/sites/:id', (req, res) => {
+app.put('/api/sites/:id', async (req, res) => {
   try {
     const { id } = req.params
     const updates = req.body
 
-    // Find site by ID
+    // Handle OCPP site metadata updates
+    if (id === 'ocpp-site' && (updates.name || updates.address || updates.city || updates.country || updates.latitude || updates.longitude || updates.siteType || updates.depotConfig)) {
+      const { name, address, city, country, latitude, longitude, siteType, depotConfig } = updates
+      
+      // Use a consistent identifier for the OCPP site
+      const OCPP_SITE_NAME = 'OCPP Charging Site'
+      
+      // Check if site record exists (by name)
+      const existingSite = await dbManager.query(
+        "SELECT id FROM sites WHERE name = $1 LIMIT 1",
+        [OCPP_SITE_NAME]
+      )
+      
+      const location = [city, country].filter(Boolean).join(', ')
+      
+      if (existingSite.rows.length > 0) {
+        // Update existing site
+        await dbManager.query(
+          `UPDATE sites 
+           SET name = $1, address = $2, location = $3, latitude = $4, longitude = $5, site_type = COALESCE($6, site_type), depot_config = COALESCE($7, depot_config), updated_at = CURRENT_TIMESTAMP
+           WHERE name = $8`,
+          [name, address, location, latitude, longitude, siteType || null, depotConfig ? JSON.stringify(depotConfig) : null, OCPP_SITE_NAME]
+        )
+        logger.info(`Site ${name} updated in database`)
+      } else {
+        // Insert new site record (let database generate UUID)
+        await dbManager.query(
+          `INSERT INTO sites (name, address, location, latitude, longitude, site_type, depot_config)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [name, address, location, latitude, longitude, siteType || null, depotConfig ? JSON.stringify(depotConfig) : null]
+        )
+        logger.info(`Site ${name} created in database`)
+      }
+      
+      return res.json({
+        success: true,
+        message: `Site ${name} updated successfully`,
+        site: { id, name, address, city, country, latitude, longitude, siteType: siteType || 'depot', depotConfig: depotConfig || null }
+      })
+    }
+
+    // Handle legacy site status updates
     const siteConnectors = simulatorState.connectors.filter(c => c.site.toLowerCase().replace(/\s+/g, '-') === id)
     
-    if (siteConnectors.length === 0) {
+    if (siteConnectors.length === 0 && id !== 'ocpp-site') {
       return res.status(404).json({ success: false, message: 'Site not found' })
     }
 
-    const siteName = siteConnectors[0].site
+    const siteName = siteConnectors[0]?.site || 'OCPP Charging Site'
 
     // Update site information (this would typically be stored in a database)
     // For now, we'll update the connector data
@@ -3663,6 +4413,54 @@ app.put('/api/sites/:id', (req, res) => {
   } catch (error) {
     logger.error('Error updating site:', error.message)
     res.status(500).json({ success: false, message: error.message })
+  }
+})
+
+// Phase 1: Minimal depot-update emitter to drive Depot Mode UI
+app.post('/api/depots/:id/depot-update', (req, res) => {
+  try {
+    const { id } = req.params
+    const { roster, departures, contractedKw } = req.body || {}
+    io.emit('depot-update', { siteId: id, roster, departures, contractedKw, timestamp: new Date().toISOString() })
+    res.json({ success: true })
+  } catch (error) {
+    logger.error('Error emitting depot-update:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// Depot configuration: GET/PUT contractedKw etc.
+app.get('/api/depots/:id/config', async (req, res) => {
+  try {
+    const { id } = req.params
+    if (id !== 'ocpp-site') return res.status(404).json({ error: 'Depot not found' })
+    const OCPP_SITE_NAME = 'OCPP Charging Site'
+    let site = await dbManager.query("SELECT depot_config FROM sites WHERE name = $1 LIMIT 1", [OCPP_SITE_NAME])
+    if (site.rows.length === 0) site = await dbManager.query("SELECT depot_config FROM sites ORDER BY updated_at DESC LIMIT 1")
+    const depotConfig = site.rows[0]?.depot_config || { contractedKw: null }
+    res.json({ depotConfig })
+  } catch (error) {
+    logger.error('Error getting depot config:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.put('/api/depots/:id/config', async (req, res) => {
+  try {
+    const { id } = req.params
+    if (id !== 'ocpp-site') return res.status(404).json({ error: 'Depot not found' })
+    const { depotConfig } = req.body || {}
+    const OCPP_SITE_NAME = 'OCPP Charging Site'
+    let existing = await dbManager.query("SELECT id FROM sites WHERE name = $1 LIMIT 1", [OCPP_SITE_NAME])
+    if (existing.rows.length > 0) {
+      await dbManager.query("UPDATE sites SET depot_config = COALESCE($1, depot_config), updated_at = CURRENT_TIMESTAMP WHERE name = $2", [depotConfig ? JSON.stringify(depotConfig) : null, OCPP_SITE_NAME])
+    } else {
+      await dbManager.query("INSERT INTO sites (name, depot_config) VALUES ($1, $2)", [OCPP_SITE_NAME, depotConfig ? JSON.stringify(depotConfig) : null])
+    }
+    res.json({ success: true })
+  } catch (error) {
+    logger.error('Error updating depot config:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
   }
 })
 
@@ -4176,6 +4974,8 @@ class DynamicPricingEngine {
       standard: [12, 13, 14, 15, 16]              // Day hours
     }
   }
+
+  
 
   calculateDynamicPrice(siteId, connectorId) {
     const now = new Date()
@@ -5408,6 +6208,23 @@ app.get('/api/vdv463/process-control/status', (req, res) => {
   }
 })
 
+// ============================================
+// Error Handlers (MUST BE LAST MIDDLEWARE)
+// ============================================
+
+// 404 handler for unknown routes
+app.use(notFoundHandler);
+
+// Global error handler
+app.use(errorHandler);
+
+// Setup global error handlers
+setupGlobalErrorHandlers();
+
+// ============================================
+// Initialize Production Systems
+// ============================================
+
 // Improved server startup with better error handling
 const startServer = async () => {
   try {
@@ -5415,111 +6232,63 @@ const startServer = async () => {
     await dbManager.connect()
     logger.info(`🗄️  Database connected successfully`)
     
+    // Initialize production systems
+    initHealthChecks({ dbManager });
+    initAuditLogger(dbManager);
+    initMetrics(dbManager);
+    logger.info('✅ Production systems initialized')
+    
     // Initialize system
     await initializeProductionData()
     await initializeAIServices()
     logger.info('✅ System initialized')
     
+    // Register services for graceful shutdown
+    shutdownManager.register('http', shutdownHandlers.httpServer(server), 10);
+    shutdownManager.register('websocket-ocpp', shutdownHandlers.websocketServer(ocppWss, 'OCPP WebSocket'), 20);
+    shutdownManager.register('websocket-socketio', shutdownHandlers.websocketServer(io, 'Socket.IO'), 20);
+    shutdownManager.register('database', shutdownHandlers.database(dbManager), 30);
+    
+    // Setup signal handlers for graceful shutdown
+    shutdownManager.setupSignalHandlers();
+    
+    let hasRetriedPort = false
     server.listen(PORT, HOST, () => {
       logger.info(`🚀 VoltPilot CSMS v3.6.49 listening on ${HOST}:${PORT}`)
       logger.info('🔌 OCPP Central System ready')
       logger.info('📊 Dashboard API endpoints available')
       logger.info(`🌐 Server running at http://${HOST}:${PORT}`)
-      logger.info(`🏥 Health check available at http://${HOST}:${PORT}/health`)
-      logger.info(`🏥 Healthz check available at http://${HOST}:${PORT}/healthz`)
+      logger.info(`🏥 Health checks: /healthz, /readyz, /status`)
+      logger.info(`📊 Metrics: /metrics`)
     })
     
     // Handle server errors
     server.on('error', (error) => {
       if (error.code === 'EADDRINUSE') {
-        const newPort = PORT + 1
-        logger.error(`❌ Port ${PORT} is already in use. Trying port ${newPort}...`)
-        server.listen(newPort, HOST, () => {
-          logger.info(`🚀 VoltPilot CSMS v3.6.49 listening on ${HOST}:${newPort}`)
-          logger.info('🔌 OCPP Central System ready')
-          logger.info('📊 Dashboard API endpoints available')
-          logger.info(`🌐 Server running at http://${HOST}:${newPort}`)
-          logger.info(`🏥 Health check available at http://${HOST}:${newPort}/health`)
-          logger.info(`🏥 Healthz check available at http://${HOST}:${newPort}/healthz`)
-        })
+        if (!hasRetriedPort) {
+          const newPort = PORT + 1
+          hasRetriedPort = true
+          logger.error(`❌ Port ${PORT} is already in use. Retrying once on port ${newPort}...`)
+          server.listen(newPort, HOST, () => {
+            logger.info(`🚀 VoltPilot CSMS v3.6.49 listening on ${HOST}:${newPort}`)
+            logger.info('🔌 OCPP Central System ready')
+            logger.info('📊 Dashboard API endpoints available')
+            logger.info(`🌐 Server running at http://${HOST}:${newPort}`)
+            logger.info(`🏥 Health check available at http://${HOST}:${newPort}/health`)
+            logger.info(`🏥 Healthz check available at http://${HOST}:${newPort}/healthz`)
+          })
+        } else {
+          logger.error('❌ Port already in use after single retry. Exiting to avoid loop.')
+          process.exit(1)
+        }
       } else {
         logger.error('❌ Server error:', error.message)
         process.exit(1)
       }
     })
     
-    // Graceful shutdown
-    process.on('SIGTERM', async () => {
-      logger.info('🔄 SIGTERM received, shutting down gracefully...')
-      
-      // Stop AI services
-      if (loadBalancer) {
-        loadBalancer.stop()
-      }
-      
-      // Close database connection
-      await dbManager.close()
-      if (pricingEngine) {
-        pricingEngine.stop()
-      }
-      if (gridIntegration) {
-        gridIntegration.stop()
-      }
-      
-      // Clear intervals
-      if (simulatorState.simInterval) {
-        clearInterval(simulatorState.simInterval)
-        simulatorState.simInterval = null
-      }
-      
-      server.close(() => {
-        logger.info('✅ Server closed')
-        process.exit(0)
-      })
-      
-      // Force close after 10 seconds
-      setTimeout(() => {
-        logger.error('❌ Forced shutdown after timeout')
-        process.exit(1)
-      }, 10000)
-    })
-    
-    process.on('SIGINT', () => {
-      logger.info('🔄 SIGINT received, shutting down gracefully...')
-      
-      // Stop AI services
-      if (loadBalancer) {
-        loadBalancer.stop()
-      }
-      if (pricingEngine) {
-        pricingEngine.stop()
-      }
-      if (gridIntegration) {
-        gridIntegration.stop()
-      }
-      
-      // Clear intervals
-      if (simulatorState.simInterval) {
-        clearInterval(simulatorState.simInterval)
-        simulatorState.simInterval = null
-      }
-      
-      server.close(() => {
-        logger.info('✅ Server closed')
-        process.exit(0)
-      })
-    })
-    
-    // Handle uncaught exceptions
-    process.on('uncaughtException', (error) => {
-      logger.error('Uncaught Exception:', error)
-      process.exit(1)
-    })
-    
-    process.on('unhandledRejection', (reason, promise) => {
-      logger.error('Unhandled Rejection at:', promise, 'reason:', reason)
-      process.exit(1)
-    })
+    // Note: Graceful shutdown is now handled by shutdownManager
+    // Old SIGTERM/SIGINT handlers have been replaced by production-grade shutdown system
     
   } catch (error) {
     logger.error('❌ Failed to start server:', error.message)

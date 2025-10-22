@@ -146,6 +146,8 @@ CREATE TABLE IF NOT EXISTS sites (
     address TEXT,
     latitude DECIMAL(10, 8),
     longitude DECIMAL(11, 8),
+    site_type VARCHAR(20) DEFAULT 'Standard',
+    depot_config JSONB,
     total_connectors INTEGER DEFAULT 0,
     available_connectors INTEGER DEFAULT 0,
     total_power DECIMAL(8,2) DEFAULT 0,
