@@ -4464,6 +4464,311 @@ app.put('/api/depots/:id/config', async (req, res) => {
   }
 })
 
+// Trips API (minimal)
+app.get('/api/trips', async (req, res) => {
+  try {
+    const { status, from, to, limit = 100, offset = 0 } = req.query
+    const clauses = []
+    const params = []
+    if (status) { params.push(status); clauses.push(`status = $${params.length}`) }
+    if (from) { params.push(from); clauses.push(`depart_at >= $${params.length}`) }
+    if (to) { params.push(to); clauses.push(`depart_at <= $${params.length}`) }
+    params.push(parseInt(limit), parseInt(offset))
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const rows = await dbManager.query(`SELECT * FROM trips ${where} ORDER BY depart_at ASC LIMIT $${params.length-1} OFFSET $${params.length}`, params)
+    res.json({ trips: rows.rows })
+  } catch (error) {
+    logger.error('Error getting trips:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/trips', async (req, res) => {
+  try {
+    const { siteId = 'ocpp-site', vehicleId, chargerId = null, departAt, energyTargetKwh = null, socTarget = null, minReadyAt = null } = req.body || {}
+    if (!vehicleId || !departAt) return res.status(400).json({ error: 'vehicleId and departAt are required' })
+    const insert = await dbManager.query(
+      `INSERT INTO trips (site_id, vehicle_id, charger_id, depart_at, energy_target_kwh, soc_target, min_ready_at, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'planned') RETURNING *`,
+      [siteId, vehicleId, chargerId, departAt, energyTargetKwh, socTarget, minReadyAt]
+    )
+    res.status(201).json({ trip: insert.rows[0] })
+  } catch (error) {
+    logger.error('Error creating trip:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// Assignment engine v1: compute simple power suggestions under depot cap
+app.post('/api/assignments/plan', async (req, res) => {
+  try {
+    const { horizonHours = 8 } = req.body || {}
+    const nowTs = Date.now()
+
+    // Determine contracted power (kW) from depot config
+    const OCPP_SITE_NAME = 'OCPP Charging Site'
+    let siteRow = await dbManager.query("SELECT depot_config FROM sites WHERE name = $1 LIMIT 1", [OCPP_SITE_NAME])
+    if (siteRow.rows.length === 0) {
+      siteRow = await dbManager.query("SELECT depot_config FROM sites ORDER BY updated_at DESC LIMIT 1")
+    }
+    const contractedKw = Number(siteRow.rows[0]?.depot_config?.contractedKw ?? 0) || 0
+
+    // Current active power
+    const activeSessions = await dbManager.query(
+      "SELECT charger_id, COALESCE(power,0)::float8 AS power FROM transactions WHERE status='Active' AND end_time IS NULL"
+    )
+    const currentActivePower = activeSessions.rows.reduce((sum, r) => sum + (Number(r.power) || 0), 0)
+
+    // Live/eligible chargers (connected or with active session)
+    const connectedIds = Array.from(ocppManager.connections.keys())
+    const activeIds = Array.from(new Set(activeSessions.rows.map(r => r.charger_id)))
+    const chargerIds = Array.from(new Set([connectedIds, activeIds].flat()))
+
+    // Fetch candidate trips within horizon
+    const trips = await dbManager.query(
+      `SELECT * FROM trips 
+       WHERE status IN ('planned','assigned') 
+         AND depart_at BETWEEN NOW() AND NOW() + ($1 || ' hours')::interval
+       ORDER BY depart_at ASC`,
+      [String(horizonHours)]
+    )
+
+    // Simple allocation
+    const suggestions = []
+    let headroom = Math.max(0, contractedKw - currentActivePower)
+    const defaultMaxKw = 150
+    const pool = chargerIds.slice()
+
+    trips.rows.forEach((t) => {
+      const departMs = new Date(t.depart_at).getTime()
+      const remainingHrs = Math.max(0.25, (departMs - nowTs) / 3600000) // min 15 min horizon
+      const remainingEnergy = t.energy_target_kwh != null ? Number(t.energy_target_kwh) : (t.soc_target != null ? 40 : 40) // fallback 40kWh
+      const requiredKw = Math.min(defaultMaxKw, Math.max(0, remainingEnergy / remainingHrs))
+      const availableKw = headroom > 0 ? Math.min(requiredKw, headroom) : 0
+      const limitKw = Number(availableKw.toFixed(2))
+      headroom = Math.max(0, headroom - limitKw)
+
+      // Pick charger: keep assigned or round-robin pool
+      let chargerId = t.charger_id || null
+      if (!chargerId) {
+        chargerId = pool.length ? pool.shift() : null
+      }
+
+      suggestions.push({
+        busId: t.vehicle_id,
+        chargerId,
+        limitKw,
+        durationMins: Math.ceil(remainingHrs * 60),
+        departAt: t.depart_at
+      })
+    })
+
+    res.json({
+      depotCapKw: contractedKw,
+      currentActivePowerKw: Number(currentActivePower.toFixed(2)),
+      headroomKw: Number(Math.max(0, contractedKw - currentActivePower).toFixed(2)),
+      suggestions
+    })
+  } catch (error) {
+    logger.error('Error planning assignments:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// Stub endpoint to accept and "apply" suggestions (no-op for now)
+app.post('/api/assignments/apply', async (req, res) => {
+  try {
+    const { suggestions = [] } = req.body || {}
+    if (!Array.isArray(suggestions)) return res.status(400).json({ error: 'suggestions must be an array' })
+
+    // Persist assignments
+    for (const s of suggestions) {
+      await dbManager.query(
+        `INSERT INTO assignments (trip_id, vehicle_id, charger_id, limit_kw, duration_mins, status)
+         VALUES ($1,$2,$3,$4,$5,'applied')`,
+        [s.tripId || null, s.busId || '', s.chargerId || null, s.limitKw || null, s.durationMins || null]
+      )
+    }
+
+    // TODO: Call SetChargingProfile per charger in future step
+    res.json({ success: true, applied: suggestions.length })
+  } catch (error) {
+    logger.error('Error applying assignments:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// Preconditioning jobs endpoints
+app.get('/api/preconditioning', async (req, res) => {
+  try {
+    const { siteId, status } = req.query
+    let query = 'SELECT * FROM preconditioning_jobs WHERE 1=1'
+    const params = []
+    if (siteId) {
+      params.push(siteId)
+      query += ` AND site_id = $${params.length}`
+    }
+    if (status) {
+      params.push(status)
+      query += ` AND status = $${params.length}`
+    }
+    query += ' ORDER BY start_at ASC LIMIT 100'
+    const result = await dbManager.query(query, params)
+    res.json({ jobs: result.rows || [] })
+  } catch (error) {
+    logger.error('Error fetching preconditioning jobs:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/preconditioning', async (req, res) => {
+  try {
+    const { siteId, vehicleId, tripId, targetTempCelsius, startAt, durationMins, vdv261MessageId } = req.body
+    if (!siteId || !vehicleId || !startAt) {
+      return res.status(400).json({ error: 'siteId, vehicleId, and startAt are required' })
+    }
+    const result = await dbManager.query(
+      `INSERT INTO preconditioning_jobs (site_id, vehicle_id, trip_id, target_temp_celsius, start_at, duration_mins, vdv261_message_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [siteId, vehicleId, tripId || null, targetTempCelsius || null, startAt, durationMins || 15, vdv261MessageId || null]
+    )
+    res.status(201).json({ job: result.rows[0] })
+  } catch (error) {
+    logger.error('Error creating preconditioning job:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.patch('/api/preconditioning/:id', async (req, res) => {
+  try {
+    const { id } = req.params
+    const { status } = req.body
+    if (!status) return res.status(400).json({ error: 'status is required' })
+    const result = await dbManager.query(
+      'UPDATE preconditioning_jobs SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *',
+      [status, id]
+    )
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Job not found' })
+    res.json({ job: result.rows[0] })
+  } catch (error) {
+    logger.error('Error updating preconditioning job:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// Depot alerts endpoints
+app.get('/api/depot-alerts', (req, res) => {
+  try {
+    const { type, severity, unacknowledged, unresolved } = req.query
+    const filters = {}
+    if (type) filters.type = type
+    if (severity) filters.severity = severity
+    if (unacknowledged === 'true') filters.unacknowledged = true
+    if (unresolved === 'true') filters.unresolved = true
+    
+    // depotAlertService would be initialized globally (placeholder for now)
+    const alerts = [] // In real implementation: depotAlertService.getAlerts(filters)
+    res.json({ alerts })
+  } catch (error) {
+    logger.error('Error fetching depot alerts:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/depot-alerts/:id/acknowledge', (req, res) => {
+  try {
+    const { id } = req.params
+    // In real implementation: depotAlertService.acknowledgeAlert(id)
+    res.json({ success: true, message: 'Alert acknowledged' })
+  } catch (error) {
+    logger.error('Error acknowledging alert:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+app.post('/api/depot-alerts/:id/resolve', (req, res) => {
+  try {
+    const { id } = req.params
+    // In real implementation: depotAlertService.resolveAlert(id)
+    res.json({ success: true, message: 'Alert resolved' })
+  } catch (error) {
+    logger.error('Error resolving alert:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
+// Depot KPIs endpoint
+app.get('/api/depots/:id/kpis', async (req, res) => {
+  try {
+    const { id } = req.params
+    
+    // Fetch KPIs from database
+    const tripResult = await dbManager.query(
+      `SELECT 
+         COUNT(*) FILTER (WHERE status = 'planned') AS planned_trips,
+         COUNT(*) FILTER (WHERE status = 'charging') AS charging_trips,
+         COUNT(*) FILTER (WHERE status = 'completed') AS completed_trips,
+         COUNT(*) FILTER (WHERE depart_at < NOW() + INTERVAL '2 hours') AS urgent_departures
+       FROM trips
+       WHERE site_id = $1
+         AND depart_at > NOW() - INTERVAL '24 hours'`,
+      [id]
+    )
+
+    const tripStats = tripResult.rows[0] || {}
+
+    const assignmentResult = await dbManager.query(
+      `SELECT COUNT(*) AS applied_assignments
+       FROM assignments
+       WHERE status = 'applied'
+         AND created_at > NOW() - INTERVAL '24 hours'`
+    )
+
+    const assignmentStats = assignmentResult.rows[0] || {}
+
+    const precondResult = await dbManager.query(
+      `SELECT 
+         COUNT(*) FILTER (WHERE status = 'scheduled') AS scheduled_precond,
+         COUNT(*) FILTER (WHERE status = 'running') AS running_precond,
+         COUNT(*) FILTER (WHERE status = 'completed') AS completed_precond
+       FROM preconditioning_jobs
+       WHERE site_id = $1
+         AND start_at > NOW() - INTERVAL '24 hours'`,
+      [id]
+    )
+
+    const precondStats = precondResult.rows[0] || {}
+
+    const kpis = {
+      trips: {
+        planned: parseInt(tripStats.planned_trips) || 0,
+        charging: parseInt(tripStats.charging_trips) || 0,
+        completed: parseInt(tripStats.completed_trips) || 0,
+        urgentDepartures: parseInt(tripStats.urgent_departures) || 0
+      },
+      assignments: {
+        applied: parseInt(assignmentStats.applied_assignments) || 0
+      },
+      preconditioning: {
+        scheduled: parseInt(precondStats.scheduled_precond) || 0,
+        running: parseInt(precondStats.running_precond) || 0,
+        completed: parseInt(precondStats.completed_precond) || 0
+      },
+      alerts: {
+        total: 0,
+        unacknowledged: 0,
+        unresolved: 0,
+        high: 0
+      }
+    }
+
+    res.json({ kpis })
+  } catch (error) {
+    logger.error('Error fetching depot KPIs:', error.message)
+    res.status(500).json({ error: 'Internal server error', message: error.message })
+  }
+})
+
 // Delete site
 app.delete('/api/sites/:id', (req, res) => {
   try {

@@ -166,6 +166,49 @@ CREATE TABLE IF NOT EXISTS site_connectors (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Trips table (Depot scheduling)
+CREATE TABLE IF NOT EXISTS trips (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    site_id VARCHAR(50) NOT NULL,
+    vehicle_id VARCHAR(100) NOT NULL,
+    charger_id VARCHAR(50),
+    depart_at TIMESTAMP NOT NULL,
+    energy_target_kwh DECIMAL(10,2),
+    soc_target INTEGER, -- percent 0..100
+    min_ready_at TIMESTAMP,
+    status VARCHAR(20) DEFAULT 'planned', -- planned | assigned | charging | completed | cancelled
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Assignments table (operator overrides/applied suggestions)
+CREATE TABLE IF NOT EXISTS assignments (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    trip_id UUID,
+    vehicle_id VARCHAR(100) NOT NULL,
+    charger_id VARCHAR(50),
+    limit_kw DECIMAL(8,2),
+    duration_mins INTEGER,
+    status VARCHAR(20) DEFAULT 'planned', -- planned | applied | cancelled
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Preconditioning jobs table (VDV261 integration)
+CREATE TABLE IF NOT EXISTS preconditioning_jobs (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    site_id VARCHAR(50) NOT NULL,
+    vehicle_id VARCHAR(100) NOT NULL,
+    trip_id UUID,
+    target_temp_celsius DECIMAL(4,1),
+    start_at TIMESTAMP NOT NULL,
+    duration_mins INTEGER DEFAULT 15,
+    status VARCHAR(20) DEFAULT 'scheduled', -- scheduled | running | completed | failed | cancelled
+    vdv261_message_id VARCHAR(100), -- optional external ref
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Create indexes for better performance
 CREATE INDEX IF NOT EXISTS idx_chargers_status ON chargers(status);
 CREATE INDEX IF NOT EXISTS idx_chargers_last_heartbeat ON chargers(last_heartbeat);
@@ -181,6 +224,13 @@ CREATE INDEX IF NOT EXISTS idx_ocpp_messages_charger_id ON ocpp_messages(charger
 CREATE INDEX IF NOT EXISTS idx_ocpp_messages_created_at ON ocpp_messages(created_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_charger_id ON sessions(charger_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_start_time ON sessions(start_time);
+CREATE INDEX IF NOT EXISTS idx_trips_site_id ON trips(site_id);
+CREATE INDEX IF NOT EXISTS idx_trips_depart_at ON trips(depart_at);
+CREATE INDEX IF NOT EXISTS idx_trips_status ON trips(status);
+CREATE INDEX IF NOT EXISTS idx_assignments_status ON assignments(status);
+CREATE INDEX IF NOT EXISTS idx_preconditioning_jobs_site_id ON preconditioning_jobs(site_id);
+CREATE INDEX IF NOT EXISTS idx_preconditioning_jobs_start_at ON preconditioning_jobs(start_at);
+CREATE INDEX IF NOT EXISTS idx_preconditioning_jobs_status ON preconditioning_jobs(status);
 
 -- Create updated_at trigger function
 CREATE OR REPLACE FUNCTION update_updated_at_column()
@@ -198,5 +248,8 @@ CREATE TRIGGER update_transactions_updated_at BEFORE UPDATE ON transactions FOR 
 CREATE TRIGGER update_charging_profiles_updated_at BEFORE UPDATE ON charging_profiles FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 CREATE TRIGGER update_configuration_keys_updated_at BEFORE UPDATE ON configuration_keys FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 CREATE TRIGGER update_sites_updated_at BEFORE UPDATE ON sites FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+CREATE TRIGGER update_trips_updated_at BEFORE UPDATE ON trips FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+CREATE TRIGGER update_assignments_updated_at BEFORE UPDATE ON assignments FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+CREATE TRIGGER update_preconditioning_jobs_updated_at BEFORE UPDATE ON preconditioning_jobs FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
 -- No default demo data - system will be populated with real OCPP chargers

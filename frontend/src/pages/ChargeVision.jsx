@@ -79,6 +79,10 @@ export default function ChargeVision({ onBack, siteId = 'ocpp-site' }) {
   const [depotDepartures, setDepotDepartures] = useState([])
   const [assignmentSuggestions, setAssignmentSuggestions] = useState({})
   const [assignments, setAssignments] = useState({})
+  const [trips, setTrips] = useState([])
+  const [tripsLoading, setTripsLoading] = useState(false)
+  const [planResult, setPlanResult] = useState(null)
+  const [newTrip, setNewTrip] = useState({ vehicleId: '', departAt: '', energyTargetKwh: '' })
 
   // Persist depot mode to localStorage and optional URL param for quick access
   useEffect(() => {
@@ -212,6 +216,21 @@ export default function ChargeVision({ onBack, siteId = 'ocpp-site' }) {
     }
   }, [siteId])
 
+  const fetchTrips = useCallback(async () => {
+    if (!depotMode) return
+    try {
+      setTripsLoading(true)
+      const res = await fetch(getApiUrl('/api/trips'))
+      if (!res.ok) throw new Error('Failed to fetch trips')
+      const data = await res.json()
+      setTrips(Array.isArray(data.trips) ? data.trips : [])
+    } catch (e) {
+      console.warn('Failed to fetch trips', e)
+    } finally {
+      setTripsLoading(false)
+    }
+  }, [depotMode])
+
   // Geocode address to get coordinates
   const geocodeAddress = async (address, city, country) => {
     try {
@@ -336,10 +355,11 @@ export default function ChargeVision({ onBack, siteId = 'ocpp-site' }) {
     const loadData = async () => {
       setLoading(true)
       await fetchSiteData()
+      await fetchTrips()
       setLoading(false)
     }
     loadData()
-  }, [fetchSiteData])
+  }, [fetchSiteData, fetchTrips])
 
   // Fetch sessions when site data is available
   useEffect(() => {
@@ -568,7 +588,31 @@ export default function ChargeVision({ onBack, siteId = 'ocpp-site' }) {
       type: 'toggle',
       value: displaySettings.showChargePoints,
       onChange: (value) => setDisplaySettings(prev => ({ ...prev, showChargePoints: value }))
-    }
+    },
+    depotMode ? {
+      label: 'Plan Assignments',
+      description: 'Generate power suggestions under depot cap',
+      type: 'button',
+      value: 'Plan Assignments',
+      onClick: async () => {
+        try {
+          const res = await fetch(getApiUrl('/api/assignments/plan'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ horizonHours: 8 })
+          })
+          if (res.ok) {
+            const data = await res.json()
+            setPlanResult(data)
+          } else {
+            setPlanResult({ error: 'Failed to plan assignments' })
+          }
+        } catch (e) {
+          setPlanResult({ error: 'Failed to plan assignments' })
+        }
+      },
+      className: 'bg-blue-600 hover:bg-blue-700 text-white'
+    } : null
   ].filter(Boolean)
 
   return (
@@ -700,6 +744,128 @@ export default function ChargeVision({ onBack, siteId = 'ocpp-site' }) {
                 </div>
               </div>
             </div>
+          </div>
+        )}
+
+        {/* Trips (simple list and add) */}
+        {depotMode && (
+          <div className={`${isDark ? 'bg-slate-800' : 'bg-white'} rounded-lg shadow p-6`}>
+            <h2 className="text-lg font-semibold mb-4">Trips</h2>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mb-4">
+              <input
+                className={`${isDark ? 'bg-slate-700 text-white' : 'bg-gray-50'} p-2 rounded`}
+                placeholder="Vehicle ID"
+                value={newTrip.vehicleId}
+                onChange={(e) => setNewTrip(prev => ({ ...prev, vehicleId: e.target.value }))}
+              />
+              <input
+                className={`${isDark ? 'bg-slate-700 text-white' : 'bg-gray-50'} p-2 rounded`}
+                placeholder="Depart At (YYYY-MM-DD HH:MM)"
+                value={newTrip.departAt}
+                onChange={(e) => setNewTrip(prev => ({ ...prev, departAt: e.target.value }))}
+              />
+              <input
+                className={`${isDark ? 'bg-slate-700 text-white' : 'bg-gray-50'} p-2 rounded`}
+                placeholder="Energy Target (kWh)"
+                value={newTrip.energyTargetKwh}
+                onChange={(e) => setNewTrip(prev => ({ ...prev, energyTargetKwh: e.target.value.replace(/[^0-9.]/g, '') }))}
+              />
+              <button
+                onClick={async () => {
+                  try {
+                    const body = {
+                      vehicleId: newTrip.vehicleId.trim(),
+                      departAt: newTrip.departAt ? new Date(newTrip.departAt).toISOString() : '',
+                      energyTargetKwh: newTrip.energyTargetKwh ? Number(newTrip.energyTargetKwh) : undefined
+                    }
+                    if (!body.vehicleId || !body.departAt) return
+                    const res = await fetch(getApiUrl('/api/trips'), {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify(body)
+                    })
+                    if (res.ok) {
+                      setNewTrip({ vehicleId: '', departAt: '', energyTargetKwh: '' })
+                      fetchTrips()
+                    }
+                  } catch (_) {}
+                }}
+                className={`rounded ${isDark ? 'bg-slate-600 text-white hover:bg-slate-500' : 'bg-blue-600 text-white hover:bg-blue-700'} px-3`}
+              >Add Trip</button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-gray-200 dark:divide-slate-700">
+                <thead>
+                  <tr>
+                    <th className={`px-4 py-2 text-left text-xs font-medium ${isDark ? 'text-gray-400' : 'text-gray-500'} uppercase tracking-wider`}>Vehicle</th>
+                    <th className={`px-4 py-2 text-left text-xs font-medium ${isDark ? 'text-gray-400' : 'text-gray-500'} uppercase tracking-wider`}>Charger</th>
+                    <th className={`px-4 py-2 text-left text-xs font-medium ${isDark ? 'text-gray-400' : 'text-gray-500'} uppercase tracking-wider`}>Depart At</th>
+                    <th className={`px-4 py-2 text-left text-xs font-medium ${isDark ? 'text-gray-400' : 'text-gray-500'} uppercase tracking-wider`}>Energy Target</th>
+                    <th className={`px-4 py-2 text-left text-xs font-medium ${isDark ? 'text-gray-400' : 'text-gray-500'} uppercase tracking-wider`}>Status</th>
+                  </tr>
+                </thead>
+                <tbody className={`divide-y ${isDark ? 'divide-slate-700' : 'divide-gray-200'}`}>
+                  {tripsLoading ? (
+                    <tr><td className="px-4 py-3 text-sm" colSpan={5}>Loading…</td></tr>
+                  ) : trips.length === 0 ? (
+                    <tr><td className="px-4 py-3 text-sm" colSpan={5}>No trips</td></tr>
+                  ) : (
+                    trips.map(t => (
+                      <tr key={t.id}>
+                        <td className="px-4 py-2 text-sm font-medium">{t.vehicle_id}</td>
+                        <td className="px-4 py-2 text-sm">{t.charger_id || '—'}</td>
+                        <td className="px-4 py-2 text-sm">{new Date(t.depart_at).toLocaleString()}</td>
+                        <td className="px-4 py-2 text-sm">{t.energy_target_kwh ?? '—'} kWh</td>
+                        <td className="px-4 py-2 text-sm">{t.status}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+            {planResult && (
+              <div className="mt-4 text-sm">
+                {planResult.error ? (
+                  <div className={isDark ? 'text-red-300' : 'text-red-600'}>Failed to plan assignments</div>
+                ) : (
+                  <div>
+                    <div className={`mb-2 ${isDark ? 'text-gray-300' : 'text-gray-700'}`}>Headroom: {planResult.headroomKw} kW</div>
+                    <div className={`mb-1 font-medium`}>Suggestions:</div>
+                    <ul className="list-disc ml-6 space-y-1">
+                      {(planResult.suggestions || []).map((s, idx) => (
+                        <li key={idx}>{s.busId} → {s.chargerId || '—'}: {s.limitKw} kW for {s.durationMins} mins</li>
+                      ))}
+                    </ul>
+                    {planResult.suggestions && planResult.suggestions.length > 0 && (
+                      <button
+                        onClick={async () => {
+                          try {
+                            const res = await fetch(getApiUrl('/api/assignments/apply'), {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ suggestions: planResult.suggestions })
+                            })
+                            if (res.ok) {
+                              const data = await res.json()
+                              alert(`Applied ${data.applied} assignment(s)!`)
+                              setPlanResult(null)
+                              fetchTrips()
+                            } else {
+                              alert('Failed to apply assignments')
+                            }
+                          } catch (err) {
+                            alert('Error applying assignments')
+                          }
+                        }}
+                        className={`mt-3 rounded ${isDark ? 'bg-green-600 hover:bg-green-500' : 'bg-green-600 hover:bg-green-700'} text-white px-4 py-2`}
+                      >
+                        Apply Plan
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 

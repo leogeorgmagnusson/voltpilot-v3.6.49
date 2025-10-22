@@ -7,18 +7,22 @@
 import logger from '../utils/logger.js'
 
 class SmartLoadBalancer {
-  constructor() {
+  constructor(dbManager = null) {
     this.ocppSystemState = null
     this.loadHistory = new Map()
     this.optimizationRules = []
     this.isActive = false
+    this.dbManager = dbManager
+    this.depotConfig = null // { contractedKw, touRates, feeders }
+    this.upcomingDepartures = []
     
     // Load balancing configuration
     this.config = {
       MAX_POWER_PER_CONNECTOR: 150, // kW
       OPTIMIZATION_INTERVAL: 30000, // 30 seconds
       LOAD_THRESHOLD: 0.8, // 80% capacity
-      BALANCE_TOLERANCE: 0.1 // 10% tolerance
+      BALANCE_TOLERANCE: 0.1, // 10% tolerance
+      DEPOT_BUFFER_KW: 20 // Reserve 20kW headroom for depot
     }
 
     this.initializeOptimizationRules()
@@ -29,6 +33,35 @@ class SmartLoadBalancer {
    */
   setOCPPSystemState(ocppSystemState) {
     this.ocppSystemState = ocppSystemState
+  }
+
+  /**
+   * Set depot configuration (contracted power, TOU rates, etc.)
+   */
+  setDepotConfig(depotConfig) {
+    this.depotConfig = depotConfig
+    logger.info(`⚡ Depot config updated: ${depotConfig.contractedKw || 0} kW contracted`)
+  }
+
+  /**
+   * Fetch upcoming departures from DB for depot optimization
+   */
+  async fetchUpcomingDepartures(siteId, horizonHours = 8) {
+    if (!this.dbManager) return []
+    try {
+      const result = await this.dbManager.query(
+        `SELECT vehicle_id, charger_id, depart_at, energy_target_kwh, soc_target, min_ready_at
+         FROM trips
+         WHERE site_id = $1 AND depart_at > NOW() AND depart_at < NOW() + INTERVAL '${horizonHours} hours'
+         ORDER BY depart_at ASC`,
+        [siteId]
+      )
+      this.upcomingDepartures = result.rows || []
+      return this.upcomingDepartures
+    } catch (err) {
+      logger.error('Error fetching departures:', err.message)
+      return []
+    }
   }
 
   /**
@@ -52,6 +85,18 @@ class SmartLoadBalancer {
         name: 'emergency_balancing',
         condition: (load) => load > this.config.LOAD_THRESHOLD,
         action: 'emergency_redistribute',
+        priority: 'critical'
+      },
+      {
+        name: 'depot_departure_priority',
+        condition: () => this.upcomingDepartures.length > 0,
+        action: 'prioritize_departures',
+        priority: 'high'
+      },
+      {
+        name: 'depot_capacity_limit',
+        condition: (totalPower) => this.depotConfig && totalPower > (this.depotConfig.contractedKw - this.config.DEPOT_BUFFER_KW),
+        action: 'enforce_depot_limit',
         priority: 'critical'
       }
     ]
@@ -223,6 +268,39 @@ class SmartLoadBalancer {
             .map(c => c.connectorId),
           expectedReduction: 'Immediate load reduction to safe levels'
         })
+        break
+
+      case 'depot_departure_priority':
+        // Prioritize charging for vehicles with upcoming departures
+        const urgentDepartures = this.upcomingDepartures.filter(d => {
+          const hoursUntilDeparture = (new Date(d.depart_at) - Date.now()) / 3600000
+          return hoursUntilDeparture < 2
+        })
+        if (urgentDepartures.length > 0) {
+          recommendations.push({
+            type: 'departure_priority',
+            action: 'prioritize_departures',
+            description: `Prioritize charging for ${urgentDepartures.length} vehicles departing within 2 hours`,
+            vehicles: urgentDepartures.map(d => d.vehicle_id),
+            chargers: urgentDepartures.map(d => d.charger_id).filter(Boolean),
+            expectedReduction: 'Ensure departure readiness'
+          })
+        }
+        break
+
+      case 'depot_capacity_limit':
+        // Enforce depot contracted power limit
+        if (this.depotConfig && currentLoad.totalPower > (this.depotConfig.contractedKw - this.config.DEPOT_BUFFER_KW)) {
+          const excessKw = currentLoad.totalPower - (this.depotConfig.contractedKw - this.config.DEPOT_BUFFER_KW)
+          recommendations.push({
+            type: 'capacity_enforcement',
+            action: 'enforce_depot_limit',
+            description: `Reduce total power by ${excessKw.toFixed(1)} kW to stay within depot capacity (${this.depotConfig.contractedKw} kW contracted)`,
+            excessKw,
+            contractedKw: this.depotConfig.contractedKw,
+            expectedReduction: 'Prevent demand charges and grid penalties'
+          })
+        }
         break
     }
 
